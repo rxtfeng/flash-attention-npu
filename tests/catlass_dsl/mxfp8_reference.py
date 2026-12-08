@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Minghua Shen.
+
 """Independent CPU MXFP8 inputs and online-attention oracle (tests only).
 
 No production quantizer, layout adapter, or kernel helper is imported here.
@@ -8,7 +10,7 @@ FP8 conversion, independently of the device bit-manipulation implementation.
 from functools import wraps
 import torch
 
-from flash_attn_npu_4.catlass_dsl import TensorwiseScales
+from flash_attn_npu_4.catlass_dsl import BlockScales
 from .golden import cached_golden
 
 SCALE_NAMES = ("q_descale", "k_descale", "v_descale")
@@ -150,7 +152,7 @@ def to_device(case, device):
         for name, value in case["kwargs"].items()
         if name not in SCALE_NAMES
     }
-    options["scales"] = TensorwiseScales(*(case["kwargs"][name].to(device) for name in SCALE_NAMES))
+    options["scales"] = BlockScales(*(case["kwargs"][name].to(device) for name in SCALE_NAMES))
     return tuple(t.to(device) for t in case["qkv"]), options
 
 

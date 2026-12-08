@@ -1,12 +1,12 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef FWD_DISPATCH_IMPL_HPP
 #define FWD_DISPATCH_IMPL_HPP
 
-#include <torch/extension.h>
+// No torch includes here: this header is compiled into the ASC dispatch TUs,
+// and torch >= 2.14 headers require C++20, which the bisheng ASC frontend
+// cannot parse. Everything below works on plain pointers from
+// fwd_dispatch.hpp's launch-args structs.
 
 #include "fwd_dispatch.hpp"
 #include "fwd_kernel.cpp"
@@ -47,10 +47,10 @@
 
 #define FWD_KERNEL_LAUNCH(KERNEL, MASK_CAT, CACHE_MODE_V, PAGE_SHAPE_V, LSE_MODE, HAS_SOFTCAP)                         \
     KERNEL<DType, float, kLayout, kLayout, CACHE_MODE_V, PAGE_SHAPE_V, MASK_CAT, kCacheLayout, LSE_MODE, HAS_SOFTCAP>  \
-        <<<a.block_dim, nullptr, a.stream>>>(a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device,  \
-                                             a.o_device, a.lse_device, a.q_seq_device, a.kv_seq_device,                \
-                                             a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,            \
-                                             a.tiling_device, a.runtime_tiling_device, a.kv_seqlen_allocated)
+        <<<a.block_dim, nullptr, a.stream>>>(                                                                          \
+            a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device, a.lse_device,         \
+            a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,            \
+            a.tiling_device, a.runtime_tiling_device, a.kv_seqlen_allocated, a.storage)
 
 template <typename DType, Format kLayout>
 void launch_fwd_impl(const FwdLaunchArgs& a)
@@ -87,9 +87,7 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                         // Only NO_MASK has an FAInferDn fast path: masked (causal /
                         // SWA) workloads always use FAInfer. Because this condition
                         // is a compile-time constant, if constexpr also prunes the
-                        // masked FAInferDn instantiations from this TU. BNSD is
-                        // supported: the per-head GM pitch is passed into loadQGM
-                        // as qHeadStride.
+                        // masked FAInferDn instantiations from this TU.
                         constexpr bool kUseDnFastPath = (MaskCat == MaskCategory::NO_MASK) && IsDN;
                         FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
                             if constexpr (kUseDnFastPath) {
@@ -108,5 +106,38 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
 #undef FWD_KERNEL_LAUNCH
 #undef FWD_MASK_SWITCH
 #undef FWD_BOOL_SWITCH
+
+// Dtype/quant-agnostic host entry (declared in fwd_dispatch.hpp): the
+// quant_mode x is_bf16 x layout selection happens here, device-side, so host
+// TUs never name the ASC dtype types (float8_e4m3_t / bfloat16_t / half).
+// gnu::used forces emission (no device TU calls it directly).
+[[gnu::used]] inline void launch_fwd_dispatch(const FwdLaunchArgs& a)
+{
+    if (a.quant_mode == 1) {
+        if (a.layout == Format::TND) {
+            launch_fwd_impl<float8_e4m3_t, Format::TND>(a);
+        } else if (a.layout == Format::BNSD) {
+            launch_fwd_impl<float8_e4m3_t, Format::BNSD>(a);
+        } else {
+            launch_fwd_impl<float8_e4m3_t, Format::BSND>(a);
+        }
+    } else if (a.is_bf16) {
+        if (a.layout == Format::TND) {
+            launch_fwd_impl<bfloat16_t, Format::TND>(a);
+        } else if (a.layout == Format::BNSD) {
+            launch_fwd_impl<bfloat16_t, Format::BNSD>(a);
+        } else {
+            launch_fwd_impl<bfloat16_t, Format::BSND>(a);
+        }
+    } else {
+        if (a.layout == Format::TND) {
+            launch_fwd_impl<half, Format::TND>(a);
+        } else if (a.layout == Format::BNSD) {
+            launch_fwd_impl<half, Format::BNSD>(a);
+        } else {
+            launch_fwd_impl<half, Format::BSND>(a);
+        }
+    }
+}
 
 #endif // FWD_DISPATCH_IMPL_HPP

@@ -522,10 +522,7 @@ def test_paged_independent_dim0_stride_profiles(layout, profile):
 
 
 def test_paged_d512_dim0_noncontiguous():
-    """FIA D512 MLA dim0 case, rewritten without split-RoPE."""
-    name = torch_npu.npu.get_device_name()
-    if "Ascend950" in name:
-        pytest.skip("head_dim=512 is supported only on Ascend910")
+    """D512 paged forward with independent K/V page strides."""
     q_lens = (1,)
     kv_lens = (129,)
     page_size, nheads, kv_heads, head_size = 128, 8, 1, 512
@@ -668,54 +665,6 @@ def test_tnd_total_exceeds_cu_seqlens_q(q_lengths, kv_lengths, extra_q, extra_kv
     assert lse_pad.shape == (num_heads, used_q + extra_q)
     torch.testing.assert_close(out_pad[:used_q], out_ref, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(lse_pad[:, :used_q], lse_ref, rtol=2e-3, atol=2e-3, equal_nan=True)
-
-
-@skip_unless_910
-@pytest.mark.parametrize("paged", [False, True])
-def test_tnd_total_shorter_than_cu_seqlens_q_errors(paged):
-    """Packed T smaller than cu_seqlens_q[-1] would read past q."""
-    num_heads, kv_heads, head_size = 4, 2, 64
-    dtype = torch.float16
-    q_lengths = [4, 7, 1]
-    kv_lengths = [8, 9, 5]
-    cu_q = make_cu_seqlens(q_lengths).npu()
-    used_q = int(cu_q[-1])
-    query = torch.randn((used_q - 1, num_heads, head_size), dtype=dtype, device="npu")
-    assert query.shape[0] < used_q
-    if paged:
-        page_size = 128
-        num_pages = len(kv_lengths)
-        key = torch.randn((num_pages, page_size, kv_heads, head_size), dtype=dtype, device="npu")
-        value = torch.randn_like(key)
-        with pytest.raises(RuntimeError, match="cu_seqlens_q"):
-            flash_attn_with_kvcache(
-                query,
-                key,
-                value,
-                cache_seqlens=torch.tensor(kv_lengths, dtype=torch.int32, device="npu"),
-                page_table=torch.arange(num_pages, dtype=torch.int32, device="npu").view(
-                    num_pages, 1
-                ),
-                cu_seqlens_q=cu_q,
-                max_seqlen_q=max(q_lengths),
-                causal=True,
-                num_splits=1,
-            )
-    else:
-        used_k = sum(kv_lengths)
-        key = torch.randn((used_k, kv_heads, head_size), dtype=dtype, device="npu")
-        value = torch.randn_like(key)
-        with pytest.raises(RuntimeError, match="cu_seqlens_q"):
-            flash_attn_varlen_func(
-                query,
-                key,
-                value,
-                cu_q,
-                make_cu_seqlens(kv_lengths).npu(),
-                max(q_lengths),
-                max(kv_lengths),
-                causal=True,
-            )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

@@ -1,5 +1,5 @@
 # Copyright (c) 2023, Tri Dao.
-# Modified by Minghua Shen, 2026
+# Modified by Minghua Shen, 2026.
 
 from typing import Any, Callable, Optional, Tuple
 
@@ -48,8 +48,8 @@ _LAYOUT_BNSD = 2
 
 
 def _transposed_bnsd_view(t):
-    """``t.transpose(1, 2)`` if ``t`` is a contiguous BNSD tensor seen as BSND, else ``None``."""
-    if t is None or t.dim() != 4 or t.is_contiguous():
+    """``t.transpose(1, 2)`` if ``t`` is packed BNSD storage seen as a BSND view, else ``None``."""
+    if t is None or t.dim() != 4:
         return None
     _, n1, _, n3 = t.shape
     if t.stride(3) == 1 and t.stride(1) == n3 and t.stride(2) == n1 * n3:
@@ -57,10 +57,10 @@ def _transposed_bnsd_view(t):
     return None
 
 
-def _detect_layout(q, k, v, page_table, cu_seqlens_k):
-    """Return ``(layout, q, k, v, out_transposed)``: the layout code shared with the C++
-    host, the operands to hand the kernel, and whether ``out`` must be transposed back to
-    match the shape of the query the caller passed in.
+def _detect_layout(q, k, v, page_table, cu_seqlens_k, qv=None):
+    """Return ``(layout, q, k, v, qv, out_transposed)``: the layout code shared with the
+    C++ host, the operands to hand the kernel, and whether ``out`` must be transposed back
+    to match the shape of the query the caller passed in.
 
     Only a stride match selects BNSD; otherwise rank-4 operands are read as BSND. Paged and
     cu-packed (TND) Q/K/V are never BNSD.
@@ -71,15 +71,22 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k):
         )
 
     if q.dim() != 4 or k.dim() != 4 or page_table is not None or cu_seqlens_k is not None:
-        return _LAYOUT_BSND, q, k, v, False
+        return _LAYOUT_BSND, q, k, v, qv, False
+
+    if qv is not None:
+        q_bnsd = _transposed_bnsd_view(q)
+        qv_bnsd = _transposed_bnsd_view(qv)
+        if q_bnsd is not None and qv_bnsd is not None:
+            return _LAYOUT_BNSD, q_bnsd, k.transpose(1, 2), v.transpose(1, 2), qv_bnsd, True
+        return _LAYOUT_BSND, q, k, v, qv, False
 
     q_bnsd = _transposed_bnsd_view(q)
     k_bnsd = _transposed_bnsd_view(k)
     v_bnsd = _transposed_bnsd_view(v)
     if q_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
-        return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, True
+        return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv, True
 
-    return _LAYOUT_BSND, q, k, v, False
+    return _LAYOUT_BSND, q, k, v, qv, False
 
 
 def _paged_kv_inner_layout(x):
@@ -118,10 +125,22 @@ def round_multiple(x, m):
 
 
 _HEADDIM_BWD_ALIGN = 64
+_HEADDIM_BWD_ALIGN_LARGE = 16
 
 
 def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
-    """Pad headdim to a multiple of 64 for the FAG bwd kernel."""
+    """
+    Pad headdim for the bwd kernel.
+
+    q/k share one headdim (must equal ``head_size_og`` from the forward);
+    v/out/dout share another. Widths up to 256 pad to a multiple of 64, which
+    matches the kernel buckets. Widths above 256 and at most 512 pad to a
+    multiple of 16; the Aligned512 kernel segments that width along K/N.
+    qk > v uses the MLA tile when the qk bucket is in (v bucket, 192] and the v
+    bucket is <= 128; otherwise v/out/dout are padded up to the qk bucket so the
+    equal-headdim kernel is valid. The caller slices gradients back to the
+    original widths. qk < v is rejected.
+    """
     q_dtype = q.dtype
     if q_dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"mha_bwd only supports FP16 and BF16, got {q_dtype}")
@@ -131,22 +150,39 @@ def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
                 f"mha_bwd: q/k/v/out/dout must have the same dtype, "
                 f"got q={q_dtype}, {name}={t.dtype}"
             )
-    if dout.size(-1) != head_size_og:
+    qk_headdim = q.size(-1)
+    if k.size(-1) != qk_headdim:
+        raise ValueError(f"q/k must share the same headdim, got {qk_headdim}/{k.size(-1)}")
+    if qk_headdim != head_size_og:
         raise ValueError(
-            f"dout headdim ({dout.size(-1)}) must equal original q/k/v headdim ({head_size_og})"
+            f"q/k headdim ({qk_headdim}) must equal original q headdim ({head_size_og})"
         )
-    qkv_out_headdims = [t.size(-1) for t in (q, k, v, out)]
-    if len(set(qkv_out_headdims)) != 1:
+    v_headdims = [t.size(-1) for t in (v, out, dout)]
+    if len(set(v_headdims)) != 1:
+        raise ValueError(f"v/out/dout must share the same headdim, got {v_headdims}")
+    v_headdim_og = v_headdims[0]
+    if v_headdim_og <= 0:
+        raise ValueError(f"v headdim must be positive, got {v_headdim_og}")
+    if qk_headdim < v_headdim_og:
         raise ValueError(
-            f"q/k/v/out must share the same headdim, got {qkv_out_headdims} "
-            "(unequal headdim is not supported)"
+            f"unequal headdim is only supported for MLA (qk > v), "
+            f"got qk={qk_headdim}, v={v_headdim_og}"
         )
-    ctx_headdim = qkv_out_headdims[0]
-    if ctx_headdim <= 0 or ctx_headdim > 256:
-        raise ValueError(f"headdim must be in (0, 256], got {ctx_headdim} ")
-    target = round_multiple(ctx_headdim, _HEADDIM_BWD_ALIGN)
+    if qk_headdim <= 0 or qk_headdim > 512:
+        raise ValueError(f"headdim must be in (0, 512], got {qk_headdim} ")
+    qk_align = _HEADDIM_BWD_ALIGN if qk_headdim <= 256 else _HEADDIM_BWD_ALIGN_LARGE
+    v_align = _HEADDIM_BWD_ALIGN if v_headdim_og <= 256 else _HEADDIM_BWD_ALIGN_LARGE
+    qk_target = round_multiple(qk_headdim, qk_align)
+    v_target = round_multiple(v_headdim_og, v_align)
+    # MLA only covers a qk bucket in (v bucket, 192] with v bucket <= 128.
+    # Every other qk > v pair, including widths up to 512, pads v to the qk
+    # bucket and uses the equal-headdim kernel.
+    if qk_headdim != v_headdim_og and not (
+        qk_target > v_target and qk_target <= 192 and v_target <= 128
+    ):
+        v_target = qk_target
 
-    def _pad(t):
+    def _pad(t, target):
         cur = t.size(-1)
         if cur == target:
             return t
@@ -154,7 +190,15 @@ def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
             raise ValueError(f"headdim {cur} > pad target {target}")
         return torch.nn.functional.pad(t, [0, target - cur])
 
-    return _pad(dout), _pad(q), _pad(k), _pad(v), _pad(out), head_size_og
+    return (
+        _pad(dout, v_target),
+        _pad(q, qk_target),
+        _pad(k, qk_target),
+        _pad(v, v_target),
+        _pad(out, v_target),
+        head_size_og,
+        v_headdim_og,
+    )
 
 
 def _validate_varlen_query(q, cu_seqlens_q, *, max_seqlen_q=None):
@@ -167,6 +211,29 @@ def _validate_varlen_query(q, cu_seqlens_q, *, max_seqlen_q=None):
     # inconsistent.
     if q.shape[0] == 0 and max_seqlen_q != 0:
         raise RuntimeError("total_q must be positive (q must contain at least one query token)")
+
+
+def _backward_head_dims(qk_dim, v_dim):
+    """Round asymmetric backward inputs up to an implemented head-dim bucket.
+
+    Up to 256, qk rounds to a 64-bucket. v stays at 128 only for the MLA tile
+    (qk bucket 192 and v <= 128); every other pair pads v up to the qk bucket.
+    Widths in (256, 512] align to 16 and share that qk bucket, so the equal
+    Aligned512 kernel runs.
+    """
+    if not 0 < v_dim < qk_dim <= 512:
+        return qk_dim, v_dim
+
+    def _align(size):
+        step = _HEADDIM_BWD_ALIGN if size <= 256 else _HEADDIM_BWD_ALIGN_LARGE
+        return round_multiple(size, step)
+
+    qk_bucket = _align(qk_dim)
+    if qk_dim <= 256:
+        v_bucket = 128 if qk_bucket == 192 and v_dim <= 128 else qk_bucket
+    else:
+        v_bucket = qk_bucket
+    return qk_bucket, v_bucket
 
 
 def _window_to_npu(window_size: Optional[int]) -> int:
@@ -209,6 +276,7 @@ def _flash_attn_forward(
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     q, k, v = _prepare_forward_qkv(q, k, v, page_table)
+    qv = qv.contiguous() if qv is not None else None
     cu_seqlens_q, cu_seqlens_k = [maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k)]
     seqused_q, seqused_k = [maybe_contiguous(x) for x in (seqused_q, seqused_k)]
     page_table = maybe_contiguous(page_table)
@@ -251,7 +319,7 @@ def _flash_attn_forward(
 # Real metadata contract:
 #
 #   all mask types:
-#       shape = (2376,)
+#       shape = (2368,)
 #
 #   dtype  = torch.uint8
 #   device = NPU
@@ -261,7 +329,7 @@ def _flash_attn_forward(
 # get_scheduler_metadata() implementation.
 # ----------------------------------------------------------------------
 
-_SCHEDULER_METADATA_TILING_BYTES = 2336
+_SCHEDULER_METADATA_TILING_BYTES = 2368
 
 
 @torch.library.custom_op(
@@ -464,7 +532,11 @@ def _flash_attn_forward_fake(
             device=q.device,
         )
     else:
-        out = torch.empty_like(q)
+        # MLA keeps q's rank/layout but writes the value head dim, which may
+        # differ from q's (unabsorbed prefill 192/128, absorbed decode qv 512).
+        out_shape = list(q.shape)
+        out_shape[-1] = v.shape[-1]
+        out = torch.empty(out_shape, dtype=q.dtype, device=q.device)
 
     if is_varlen_q:
         # (num_heads, total_q)
@@ -515,6 +587,7 @@ def _flash_attn_backward_op(
     window_size_right: int,
     softcap: float,
     deterministic: bool,
+    original_qk_gt_v: bool = False,
 ) -> torch.Tensor:
     # Same storage detection as forward; retain logical BSND shapes for host/output.
     if cu_seqlens_q is not None:
@@ -547,6 +620,7 @@ def _flash_attn_backward_op(
         deterministic,
         0,  # sm_margin
         layout,
+        original_qk_gt_v,
     )
     return softmax_d
 
@@ -574,6 +648,7 @@ def _flash_attn_backward_op_fake(
     window_size_right: int,
     softcap: float,
     deterministic: bool,
+    original_qk_gt_v: bool = False,
 ) -> torch.Tensor:
     """Metadata-only fake for V4 A2 backward_op. Returns softmax_d; mutates dq/dk/dv."""
     is_varlen_q = cu_seqlens_q is not None
@@ -637,6 +712,7 @@ def _flash_attn_backward(
     page_table: Optional[torch.Tensor] = None,
     gather_kv_indices: Optional[torch.Tensor] = None,
     learnable_sink: Optional[torch.Tensor] = None,
+    original_qk_gt_v: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FA4-aligned backward wrapper around FAG_v4. Returns (dq, dk, dv)."""
     del (
@@ -677,12 +753,36 @@ def _flash_attn_backward(
     if dv is None:
         dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
 
+    qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
+    original_qk_gt_v = original_qk_gt_v or qk_head_dim > v_head_dim
+    qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
+    pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
+    if pad_heads:
+        if softmax_scale is None:
+            softmax_scale = qk_head_dim ** (-0.5)
+        q_kernel, k_kernel = [
+            torch.nn.functional.pad(x, (0, qk_bucket - qk_head_dim))
+            if qk_bucket != qk_head_dim
+            else x
+            for x in (q, k)
+        ]
+        v_kernel, out_kernel, dout_kernel = [
+            torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
+            for x in (v, out, dout)
+        ]
+        dq_kernel = torch.empty(q_kernel.shape, dtype=q.dtype, device=q.device)
+        dk_kernel = torch.empty(k_kernel.shape, dtype=k.dtype, device=k.device)
+        dv_kernel = torch.empty(v_kernel.shape, dtype=v.dtype, device=v.device)
+    else:
+        q_kernel, k_kernel, v_kernel, out_kernel, dout_kernel = q, k, v, out, dout
+        dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
+
     _flash_attn_backward_op(
-        dout,
-        q,
-        k,
-        v,
-        out,
+        dout_kernel,
+        q_kernel,
+        k_kernel,
+        v_kernel,
+        out_kernel,
         lse,
         cu_seqlens_q,
         cu_seqlens_k,
@@ -690,16 +790,21 @@ def _flash_attn_backward(
         seqused_k,
         max_seqlen_q,
         max_seqlen_k,
-        dq,
-        dk,
-        dv,
+        dq_kernel,
+        dk_kernel,
+        dv_kernel,
         softmax_scale,
         causal,
         _window_to_npu(window_size_left),
         _window_to_npu(window_size_right),
         softcap,
         deterministic,
+        original_qk_gt_v,
     )
+    if pad_heads:
+        dq.copy_(dq_kernel[..., :qk_head_dim])
+        dk.copy_(dk_kernel[..., :qk_head_dim])
+        dv.copy_(dv_kernel[..., :v_head_dim])
     return dq, dk, dv
 
 
@@ -731,12 +836,11 @@ class FlashAttnFunc(torch.autograd.Function):
         block_sparse_tensors=None,
         block_sparse_tensors_bwd=None,
         return_lse=False,
+        disable_scheduler_metadata=True,
     ):
         if softmax_scale is None:
             softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
 
-        # Compute scheduler metadata on the AICPU (no D2H/H2D sync), matching
-        # the v3 dense path. cache_seqlens holds the per-batch KV lengths.
         batch_size, seqlen_q, num_heads, head_size = q.shape
         seqlen_k = k.shape[1]
         num_heads_k = k.shape[2]
@@ -744,22 +848,27 @@ class FlashAttnFunc(torch.autograd.Function):
         # get_scheduler_metadata only takes numbers and reads them as BSND, so the
         # sizes above come from the pre-detection shapes; BNSD only re-views the
         # same storage.
-        layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
-        seqused_k = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=q.device)
-        scheduler_metadata = get_scheduler_metadata(
-            max_seqlen_q=seqlen_q,
-            max_seqlen_k=seqlen_k,
-            nheads=num_heads,
-            nheads_kv=num_heads_k,
-            headdim=head_size,
-            num_splits=num_splits,
-            headdim_v=head_size_v,
-            pack_gqa=pack_gqa,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            seqused_k=seqused_k,
-        )
+        layout, q, k, v, qv, out_transposed = _detect_layout(q, k, v, None, None, qv)
+        scheduler_metadata = None
+        if not disable_scheduler_metadata:
+            # Opt-in AICPU scheduler metadata (no D2H/H2D sync). Off by default,
+            # matching v2/v3: it costs a ComputeFAMetadataV4 + WriteFARuntime
+            # AICPU round trip on every call.
+            seqused_k = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=q.device)
+            scheduler_metadata = get_scheduler_metadata(
+                max_seqlen_q=seqlen_q,
+                max_seqlen_k=seqlen_k,
+                nheads=num_heads,
+                nheads_kv=num_heads_k,
+                headdim=head_size,
+                num_splits=num_splits,
+                headdim_v=head_size_v,
+                pack_gqa=pack_gqa,
+                causal=causal,
+                window_size_left=window_size[0],
+                window_size_right=window_size[1],
+                seqused_k=seqused_k,
+            )
 
         out, softmax_lse = _flash_attn_forward(
             q,
@@ -822,7 +931,9 @@ class FlashAttnFunc(torch.autograd.Function):
         if win_r is not None and win_r < 0:
             win_r = None
 
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
+        dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
+            dout, q, k, v, out, ctx.head_size_og
+        )
         dq, dk, dv = _flash_attn_backward(
             q,
             k,
@@ -854,10 +965,11 @@ class FlashAttnFunc(torch.autograd.Function):
             page_table=None,
             gather_kv_indices=ctx.gather_kv_indices,
             learnable_sink=ctx.learnable_sink,
+            original_qk_gt_v=head_size_og > head_size_v_og,
         )
         dq = dq[..., :head_size_og]
         dk = dk[..., :head_size_og]
-        dv = dv[..., :head_size_og]
+        dv = dv[..., :head_size_v_og]
         return (
             dq,
             dk,
@@ -880,6 +992,7 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # block_sparse_tensors
             None,  # block_sparse_tensors_bwd
             None,  # return_lse
+            None,  # disable_scheduler_metadata
         )
 
 
@@ -917,7 +1030,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse=False,
         scheduler_metadata=None,
         seqlen_k_per_split=None,
-        disable_scheduler_metadata=False,
+        disable_scheduler_metadata=True,
     ):
         if cu_seqlens_q is not None:
             _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
@@ -1052,7 +1165,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if win_r is not None and win_r < 0:
             win_r = None
 
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
+        dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
+            dout, q, k, v, out, ctx.head_size_og
+        )
         dq, dk, dv = _flash_attn_backward(
             q,
             k,
@@ -1084,10 +1199,11 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             page_table=ctx.page_table,
             gather_kv_indices=ctx.gather_kv_indices,
             learnable_sink=ctx.learnable_sink,
+            original_qk_gt_v=head_size_og > head_size_v_og,
         )
         dq = dq[..., :head_size_og]
         dk = dk[..., :head_size_og]
-        dv = dv[..., :head_size_og]
+        dv = dv[..., :head_size_v_og]
         return (
             dq,
             dk,
@@ -1145,6 +1261,11 @@ def flash_attn_func(
     block_sparse_tensors=None,
     block_sparse_tensors_bwd=None,
     return_lse=False,
+    gather_bwd_recompute_p=False,  # Not supported on NPU
+    gather_bwd_token_chunk=None,  # Not supported on NPU
+    config=None,  # Not supported on NPU
+    scales=None,  # Not supported on NPU
+    disable_scheduler_metadata: bool = True,
 ):
     """Forward pass of FlashAttention for dense (batch-major) inputs.
 
@@ -1154,8 +1275,10 @@ def flash_attn_func(
     heads 0, 1, 2 of Q attend to head 0 of K, V, and heads 3, 4, 5 of Q attend to
     head 1 of K, V.
 
-    The scheduler metadata (tiling + attention mask) is computed on the AICPU so
-    no device->host->device sync breaks the training pipeline.
+    Scheduler metadata (tiling + attention mask) is off by default, matching v2/v3:
+    the fallback path computes the tiling on the host. Pass
+    ``disable_scheduler_metadata=False`` to opt into the AICPU precomputed
+    metadata.
 
     Arguments:
         q: (batch_size, seqlen, nheads, headdim)
@@ -1177,6 +1300,8 @@ def flash_attn_func(
         block_sparse_tensors / block_sparse_tensors_bwd: (Not supported on NPU)
         aux_tensors / aux_scalars: (Not supported on NPU)
         return_lse: bool. Whether to return the logsumexp of the attention scores.
+        gather_bwd_recompute_p / gather_bwd_token_chunk: (Not supported on NPU)
+        config / scales: (Not supported on NPU)
 
     Return:
         out: (batch_size, seqlen, nheads, headdim_v).
@@ -1194,6 +1319,12 @@ def flash_attn_func(
         raise NotImplementedError(
             "FA4 Flex attention requires Ascend 950; Ascend 910 is not supported"
         )
+    if gather_bwd_recompute_p or gather_bwd_token_chunk is not None:
+        raise NotImplementedError("Ascend 910 FA4 does not support gather_bwd_* options")
+    if config is not None:
+        raise NotImplementedError("Ascend 910 FA4 does not support config")
+    if scales is not None:
+        raise NotImplementedError("Ascend 910 FA4 does not support FP8 dequantization scales")
     # Empty aux containers are equivalent to omitted auxiliary inputs.
     aux_tensors = aux_scalars = None
     return FlashAttnFunc.apply(
@@ -1218,6 +1349,7 @@ def flash_attn_func(
         block_sparse_tensors,
         block_sparse_tensors_bwd,
         return_lse,
+        disable_scheduler_metadata,
     )
 
 
@@ -1252,7 +1384,7 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     scheduler_metadata=None,
     seqlen_k_per_split: Optional[int] = None,
-    disable_scheduler_metadata: bool = False,
+    disable_scheduler_metadata: bool = True,
 ):
     """
     FlashAttention for variable-length sequences with optional paged KV cache.

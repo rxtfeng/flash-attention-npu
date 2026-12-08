@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef CATLASS_GEMM_BLOCK_MMAD_QK_HPP_T
 #define CATLASS_GEMM_BLOCK_MMAD_QK_HPP_T
@@ -20,13 +26,14 @@
 
 namespace Catlass::Gemm::Block {
 
-template <bool PAGED_CACHE_FLAG_, bool ENABLE_UNIT_FLAG_, class L1TileShape_, class L0TileShape_, class AType_,
-          class BType_, class CType_, class BiasType_, class TileCopy_, class TileMmad_>
-struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1TileShape_, L0TileShape_, AType_, BType_,
-                 CType_, BiasType_, TileCopy_, TileMmad_> {
+template <bool PAGED_CACHE_FLAG_, bool ENABLE_UNIT_FLAG_, bool ND2NZ_SPLIT_HEADS_, class L1TileShape_,
+          class L0TileShape_, class AType_, class BType_, class CType_, class BiasType_, class TileCopy_,
+          class TileMmad_>
+struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_SPLIT_HEADS_>, L1TileShape_,
+                 L0TileShape_, AType_, BType_, CType_, BiasType_, TileCopy_, TileMmad_> {
   public:
     // Type Aliases
-    using DispatchPolicy = MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>;
+    using DispatchPolicy = MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_SPLIT_HEADS_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using L1TileShape = L1TileShape_;
     using L0TileShape = L0TileShape_;
@@ -70,6 +77,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     static constexpr uint32_t COORD_DIM0 = 0;
     static constexpr uint32_t COORD_DIM1 = 1;
     static constexpr uint32_t COORD_DIM2 = 2;
+    static constexpr uint32_t ND2NZ_SRC_D_LIMIT = 65535U;
+    static constexpr bool SPLIT_Q_HEADS = DispatchPolicy::ND2NZ_SPLIT_HEADS;
 
     static_assert(std::is_same_v<LayoutC, layout::RowMajor>, "LayoutC only support RowMajor yet!");
 
@@ -87,8 +96,37 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pageStride = stride;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, uint32_t nDyn, uint32_t kDyn,
-                                uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0, uint32_t qDyn = 0)
+    // MLA absorbed decode: QK head dim is [latent | rope]. gA/gB and the
+    // K source hold the latent, rope is separate; one 576-wide QK spans both.
+    __aicore__ inline void SetMlaLatentQ(uint32_t headStride, uint32_t tokenStride)
+    {
+        mlaLatentQHeadStride = headStride;
+        mlaLatentQStride = tokenStride;
+    }
+
+    __aicore__ inline void SetMlaRopeQ(AscendC::GlobalTensor<ElementA> g, uint32_t headStride, uint32_t tokenStride)
+    {
+        mlaRopeQ = g;
+        mlaRopeQHeadStride = headStride;
+        mlaRopeQStride = tokenStride;
+    }
+
+    __aicore__ inline void SetMlaRopeK(AscendC::GlobalTensor<ElementB> g, uint32_t tokenStride, uint64_t pageStrideIn)
+    {
+        mlaAbsorbed = true;
+        mlaRopeK = g;
+        mlaRopeKStride = tokenStride;
+        mlaRopeKPageStride = pageStrideIn;
+    }
+
+    __aicore__ inline void SetMlaLatentDim(uint32_t dim)
+    {
+        mlaLatentDim = dim;
+    }
+
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
+                                uint32_t l1BufAddrStart = 0, uint32_t qDyn = 0)
     {
         maxKVStackLen = KVStackLen;
         // Q is resident for the whole task; qDyn defaults to the KV tile width
@@ -107,24 +145,94 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         l1KDynamic = kDyn;
     }
 
+    // Stage one Q head-dim segment into columns [segStart, segStart +
+    // segWidth) of the L1 zN block; keeps the parent stride for C0 landing.
+    __aicore__ inline void loadQSegmentToL1(AscendC::GlobalTensor<ElementA> gSrc, uint32_t segStart, uint32_t segWidth,
+                                            uint32_t srcHeadStride, uint32_t srcTokenStride, uint32_t rowNum,
+                                            uint32_t rowNumRound, uint32_t singleGroupHeads,
+                                            LayoutAInL1 const& layoutAInL1)
+    {
+        LayoutAInL1 layoutSeg = layoutAInL1.GetTileLayout(MakeCoord(rowNum, segWidth));
+        MatrixCoord dstCoord{0, segStart};
+        auto dst = l1ATensor[layoutAInL1.GetOffset(dstCoord)];
+        uint32_t tokenNumPerGroup = rowNum / singleGroupHeads;
+        if (singleGroupHeads == 1U) {
+            LayoutA denseSrc(rowNum, segWidth, srcTokenStride);
+            copyGmToL1A(dst, gSrc, layoutSeg, denseSrc);
+        } else if constexpr (SPLIT_Q_HEADS) {
+            if (srcHeadStride <= ND2NZ_SRC_D_LIMIT && srcTokenStride <= ND2NZ_SRC_D_LIMIT) {
+                LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
+                copyGmToL1A(dst, gSrc, layoutSeg, headSrc, tokenNumPerGroup, srcTokenStride, tokenNumPerGroup,
+                            BLOCK_SIZE, rowNumRound);
+            } else {
+                // The head pitch (BNSD: maxQSeqlen * embed) exceeds Nd2NzParams::srcDValue (uint16_t)
+                LayoutA denseSrc(tokenNumPerGroup, segWidth, srcTokenStride);
+                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+                    auto dstH = dst[static_cast<uint32_t>(
+                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+                    copyGmToL1A(dstH, gSrc[static_cast<uint64_t>(h) * srcHeadStride], layoutSeg, denseSrc);
+                }
+            }
+        } else {
+            LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
+            copyGmToL1A(dst, gSrc, layoutSeg, headSrc, tokenNumPerGroup, srcTokenStride, tokenNumPerGroup, BLOCK_SIZE,
+                        rowNumRound);
+        }
+    }
+
     // layoutA carries the per-head plane pitch in its row stride (stride(0)):
     // embed for BSND / TND, maxQSeqlen * embed for BNSD. That value is the
     // Nd2Nz source row distance (srcDValue). srcNdStride is the distance
     // between successive token groups (= the Q token stride): qHeads * embed
     // for BSND / TND, embed for BNSD.
     __aicore__ inline void loadQGM(AscendC::GlobalTensor<ElementA> gA, LayoutA layoutA, uint32_t rowNum,
-                                   uint32_t& singleGroupHeads, uint32_t srcNdStride)
+                                   uint32_t& singleGroupHeads, uint32_t srcNdStride, uint32_t qL1Offset = 0,
+                                   bool firstSegment = true, bool lastSegment = true)
     {
         uint32_t embed = layoutA.shape(1);
         uint32_t rowNumRound = RoundUp(rowNum, L1AAlignHelper::M_ALIGNED);
         uint32_t tokenNumPerGroup = rowNum / singleGroupHeads;
         auto layoutSingleANd = layoutA.GetTileLayout(MakeCoord(singleGroupHeads, embed));
         LayoutAInL1 layoutAInL1 = LayoutAInL1::template MakeLayout<ElementA>(rowNum, embed);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
-        copyGmToL1A(l1ATensor, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, srcNdStride, tokenNumPerGroup,
-                    BLOCK_SIZE, rowNumRound);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+        if (firstSegment) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
+        }
+        auto l1Q = l1ATensor[qL1Offset];
+        if (mlaAbsorbed) {
+            // Absorbed decode: gA is the latent (nope) query, mlaRopeQ the
+            // rope query; both fill one 576-wide block, latent first.
+            loadQSegmentToL1(gA, 0U, mlaLatentDim, mlaLatentQHeadStride, mlaLatentQStride, rowNum, rowNumRound,
+                             singleGroupHeads, layoutAInL1);
+            loadQSegmentToL1(mlaRopeQ, mlaLatentDim, embed - mlaLatentDim, mlaRopeQHeadStride, mlaRopeQStride, rowNum,
+                             rowNumRound, singleGroupHeads, layoutAInL1);
+        } else if (singleGroupHeads == 1U) {
+            // One head per task (MHA / GQA head-slice): the Q tile is a single dense
+            // ND block, so one ND2NZ covers all rows. The multi-group form below
+            // emits one ND2NZ per token group, which is far less MTE2 efficient.
+            LayoutA denseSrc(rowNum, embed, srcNdStride);
+            copyGmToL1A(l1Q, gA, layoutAInL1, denseSrc);
+        } else if constexpr (SPLIT_Q_HEADS) {
+            if (static_cast<uint64_t>(layoutA.stride(0)) <= ND2NZ_SRC_D_LIMIT && srcNdStride <= ND2NZ_SRC_D_LIMIT) {
+                copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, srcNdStride, tokenNumPerGroup,
+                            BLOCK_SIZE, rowNumRound);
+            } else {
+                // Same per-head copy as loadQSegmentToL1, over the whole embed width.
+                LayoutA denseSrc(tokenNumPerGroup, embed, srcNdStride);
+                uint32_t srcHeadStride = static_cast<uint32_t>(layoutA.stride(0));
+                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+                    auto dstH = l1Q[static_cast<uint32_t>(
+                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+                    copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * srcHeadStride], layoutAInL1, denseSrc);
+                }
+            }
+        } else {
+            copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, srcNdStride, tokenNumPerGroup,
+                        BLOCK_SIZE, rowNumRound);
+        }
+        if (lastSegment) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+        }
     }
 
     __aicore__ inline void setBlockParam(uint32_t stackSeqTile, uint32_t& blockStart, uint32_t& blockEnd,
@@ -192,9 +300,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                       LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualOriShape,
                                       uint32_t nIdx, uint32_t nLoop, uint32_t blockSize, uint32_t strideKV,
                                       bool = false, AscendC::GlobalTensor<ElementB> = AscendC::GlobalTensor<ElementB>(),
-                                      uint64_t = 0,
-                                      AscendC::GlobalTensor<int32_t> = AscendC::GlobalTensor<int32_t>(), uint32_t = 0,
-                                      uint32_t = 0)
+                                      uint64_t = 0, AscendC::GlobalTensor<int32_t> = AscendC::GlobalTensor<int32_t>(),
+                                      uint32_t = 0, uint32_t = 0, uint32_t qL1Offset = 0)
     {
         uint32_t rowNum = actualOriShape[COORD_DIM0];
         uint32_t stackSeqTile = actualOriShape[COORD_DIM1];
@@ -203,7 +310,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         // D>256 streams K in l1KDynamic-wide head-dim slices.
         if (embed > EMBED_SPLIT_SIZE * 2U) {
             headDimSplitQK(gA, gB, gC, gBlockTable, layoutA, layoutB, layoutC, actualOriShape, nIdx, blockSize,
-                           strideKV);
+                           strideKV, qL1Offset);
             return;
         }
 
@@ -278,7 +385,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
 
                     LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL0Actual, kL0Actual);
                     MatrixCoord l1ATileCoord{mL0Idx * L0TileShape::M, kL0Idx * L0TileShape::K};
-                    auto l1ATile = l1ATensor[layoutAInL1.GetOffset(l1ATileCoord)];
+                    auto l1ATile = l1ATensor[qL1Offset + layoutAInL1.GetOffset(l1ATileCoord)];
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                     copyL1ToL0A(l0ATensor[l0ABPingPongFlag], l1ATile, layoutAInL0, layoutAInL1);
@@ -322,6 +429,18 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                                  uint32_t dSlice, uint32_t kActual, uint32_t nActual, uint32_t stage)
     {
         LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(kActual, nActual);
+        // MLA absorbed: head dim is [latent | rope]; latent slices come from
+        // gB and the rope tail from a separate tensor with its own pitches.
+        AscendC::GlobalTensor<ElementB> src = gB;
+        uint32_t srcStride = strideKV;
+        uint64_t srcPageStride = pageStride;
+        uint32_t dOffset = dSlice * l1KDynamic;
+        if (mlaAbsorbed && dOffset >= mlaLatentDim) {
+            src = mlaRopeK;
+            srcStride = mlaRopeKStride;
+            srcPageStride = mlaRopeKPageStride;
+            dOffset -= mlaLatentDim;
+        }
         if constexpr (PAGED_CACHE_FLAG_) {
             uint32_t pageIdx = rowBase / blockSize;
             uint32_t pageOff = rowBase % blockSize;
@@ -329,21 +448,22 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             while (dstRow < nActual) {
                 const uint32_t segLen = AscendC::Std::min(nActual - dstRow, blockSize - pageOff);
                 const uint32_t blockTableId = gBlockTable.GetValue(pageIdx);
-                const uint64_t gOffset = static_cast<uint64_t>(blockTableId) * pageStride +
-                                         static_cast<uint64_t>(pageOff) * strideKV + dSlice * l1KDynamic;
-                auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, segLen));
+                const uint64_t gOffset = static_cast<uint64_t>(blockTableId) * srcPageStride +
+                                         static_cast<uint64_t>(pageOff) * srcStride + dOffset;
+                auto layoutBTile = mlaAbsorbed ? LayoutB(kActual, segLen, srcStride)
+                                               : layoutB.GetTileLayout(MakeCoord(kActual, segLen));
                 MatrixCoord l1BTileCoord{0, dstRow};
                 auto l1BTile = l1BTensor[stage][layoutBInL1.GetOffset(l1BTileCoord)];
-                copyGmToL1B(l1BTile, gB[gOffset], layoutBInL1, layoutBTile);
+                copyGmToL1B(l1BTile, src[gOffset], layoutBInL1, layoutBTile);
                 dstRow += segLen;
                 ++pageIdx;
                 pageOff = 0U;
             }
         } else {
-            const uint64_t gOffset =
-                static_cast<uint64_t>(rowBase) * strideKV + static_cast<uint64_t>(dSlice) * l1KDynamic;
-            auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
-            copyGmToL1B(l1BTensor[stage], gB[gOffset], layoutBInL1, layoutBTile);
+            const uint64_t gOffset = static_cast<uint64_t>(rowBase) * srcStride + dOffset;
+            auto layoutBTile =
+                mlaAbsorbed ? LayoutB(kActual, nActual, srcStride) : layoutB.GetTileLayout(MakeCoord(kActual, nActual));
+            copyGmToL1B(l1BTensor[stage], src[gOffset], layoutBInL1, layoutBTile);
         }
     }
 
@@ -351,7 +471,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     headDimSplitQK(AscendC::GlobalTensor<ElementA> gA, AscendC::GlobalTensor<ElementB> gB,
                    AscendC::GlobalTensor<ElementC> gC, AscendC::GlobalTensor<int32_t> gBlockTable, LayoutA layoutA,
                    LayoutB layoutB, LayoutC layoutC, GemmCoord actualOriShape, uint32_t nIdx, uint32_t blockSize,
-                   uint32_t strideKV)
+                   uint32_t strideKV, uint32_t qL1Offset = 0)
     {
         const uint32_t rowNum = actualOriShape[COORD_DIM0];
         const uint32_t stackSeqTile = actualOriShape[COORD_DIM1];
@@ -390,7 +510,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
 
                         LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL0Actual, kL0Actual);
                         MatrixCoord l1ATileCoord{mL0Idx * L0TileShape::M, kGlobalOffset};
-                        auto l1ATile = l1ATensor[layoutAInL1.GetOffset(l1ATileCoord)];
+                        auto l1ATile = l1ATensor[qL1Offset + layoutAInL1.GetOffset(l1ATileCoord)];
 
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                         copyL1ToL0A(l0ATensor[l0ABPingPongFlag], l1ATile, layoutAInL0, layoutAInL1);
@@ -459,6 +579,18 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     uint32_t blockStartOffset = 0;
     uint32_t maxKVStackLen = 0;
     uint64_t pageStride = 0;
+
+    // MLA split-source state (see SetMlaLatentQ / SetMlaRopeQ / SetMlaRopeK).
+    bool mlaAbsorbed = false;
+    uint32_t mlaLatentDim = 0;
+    uint32_t mlaLatentQHeadStride = 0;
+    uint32_t mlaLatentQStride = 0;
+    AscendC::GlobalTensor<ElementA> mlaRopeQ;
+    uint32_t mlaRopeQHeadStride = 0;
+    uint32_t mlaRopeQStride = 0;
+    AscendC::GlobalTensor<ElementB> mlaRopeK;
+    uint32_t mlaRopeKStride = 0;
+    uint64_t mlaRopeKPageStride = 0;
 };
 
 } // namespace Catlass::Gemm::Block

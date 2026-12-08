@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
@@ -83,8 +89,9 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pingPongState = state;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, uint32_t nDyn, uint32_t kDyn,
-                                uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
+                                uint32_t l1BufAddrStart = 0)
     {
         maxKVStackLen = KVStackLen;
         // Allocate L1 memory space
@@ -148,21 +155,16 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         curBlockIdx++;
     }
 
-    __aicore__ inline
-    void operator()(
-        AscendC::GlobalTensor<ElementA> gA,
-        AscendC::GlobalTensor<ElementB> gB,
-        AscendC::GlobalTensor<ElementC> gC,
-        AscendC::GlobalTensor<int32_t> gBlockTable,
-        LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualOriShape,
-        uint32_t &nIdx, uint32_t &nLoop, uint32_t &blockSize, uint32_t kvSeqlen, uint32_t strideKV,
-        uint32_t blockStackNum, Arch::CrossCoreFlag softmaxFlag,
-        bool doCopyback = false,
-        AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
-        uint64_t cacheRowBase = 0,
-        AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
-        uint32_t cachePageSize = 0,
-        uint32_t cacheTableBase = 0, bool firstSegment = true)
+    __aicore__ inline void operator()(AscendC::GlobalTensor<ElementA> gA, AscendC::GlobalTensor<ElementB> gB,
+                                      AscendC::GlobalTensor<ElementC> gC, AscendC::GlobalTensor<int32_t> gBlockTable,
+                                      LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualOriShape,
+                                      uint32_t& nIdx, uint32_t& nLoop, uint32_t& blockSize, uint32_t kvSeqlen,
+                                      uint32_t strideKV, uint32_t blockStackNum, Arch::CrossCoreFlag softmaxFlag,
+                                      bool doCopyback = false,
+                                      AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
+                                      uint64_t cacheRowBase = 0,
+                                      AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
+                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, bool firstSegment = true)
     {
         (void)doCopyback;
         (void)gBCache;

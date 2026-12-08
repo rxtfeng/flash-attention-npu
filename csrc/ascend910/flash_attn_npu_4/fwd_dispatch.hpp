@@ -1,7 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 //
 // Forward (FAInfer) kernel dispatch, isolated into per-(dtype, layout)
@@ -23,8 +20,15 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
+// Host TUs (flash_api.cpp) include this lightweight interface header too;
+// they get the GM_ADDR/__aicore__ vocabulary from this extension's host_compat.hpp
+// instead of the ASC-only kernel_operator.h.
+#if defined(__CCE__)
 #include <kernel_operator.h>
+#endif
 #include "kernel_common.hpp"
 
 struct FwdLaunchArgs {
@@ -39,6 +43,7 @@ struct FwdLaunchArgs {
     bool is_local; // sliding-window attention (MASK_SWA)
     bool flashDecodeFlag;
     bool has_softcap;
+    bool mlaDecodeGemv;
     uint8_t* qDevice;
     uint8_t* kDevice;
     uint8_t* vDevice;
@@ -55,12 +60,27 @@ struct FwdLaunchArgs {
     uint8_t* sequsedQDevice;
     uint8_t* sequsedKVDevice;
     uint8_t* sinkDevice; // nullptr disables learnable_sink
+    uint8_t* qvDevice;
 };
+
+// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
+// consume it; both toolchains compile this header (-std=c++17 on the ASC
+// side, C++17/C++20 on the host side), so these pinned offsets turn any
+// header-region layout divergence into a compile error instead of a silent
+// cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp
 // via fwd_dispatch_impl.hpp. Each TU instantiates one launch_fwd_dtype<DType, kLayout>.
 template <typename DType, KernelCommon::FaiKenel::inputLayout kLayout>
 void launch_fwd_dtype(const FwdLaunchArgs& a);
+
+// Dtype-agnostic entry (is_bf16 x layout selection happens device-side), defined
+// in fwd_dispatch_impl.hpp. Host TUs call this so they never name the ASC dtype
+// types (unavailable to the host frontend for torch >= 2.14 builds).
+void launch_fwd_dispatch(uint32_t layout, const FwdLaunchArgs& a);
 
 // Runtime entry: the input layout (TND / BSND / BNSD) is fixed at the call site,
 // then the matching dtype's launcher is selected. launch_fwd_dtype is explicitly
@@ -68,9 +88,5 @@ void launch_fwd_dtype(const FwdLaunchArgs& a);
 template <KernelCommon::FaiKenel::inputLayout kLayout>
 inline void launch_fwd(const FwdLaunchArgs& a)
 {
-    if (a.is_bf16) {
-        launch_fwd_dtype<bfloat16_t, kLayout>(a);
-    } else {
-        launch_fwd_dtype<half, kLayout>(a);
-    }
+    launch_fwd_dispatch(static_cast<uint32_t>(kLayout), a);
 }

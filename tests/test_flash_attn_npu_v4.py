@@ -10,7 +10,9 @@ from tests.common.attention_ref import cached_autograd_grads, ref_flash_attentio
 from tests.common.compare import assert_fa_close
 from tests.common.test_utils import (
     gather_paged_kv_batch,
+    make_attention_inputs,
     make_block_table,
+    make_cu_seqlens,
     make_golden_attention_mask,
     make_packed_random_tensor,
     make_paged_kv_cache,
@@ -25,6 +27,11 @@ from flash_attn_npu_4 import (
     flash_attn_func,
     flash_attn_varlen_func,
 )
+
+if "Ascend950" in torch_npu.npu.get_device_name():
+    from flash_attn_npu_4.flash_attn_npu_interface_950 import _flash_attn_backward
+else:
+    from flash_attn_npu_4.flash_attn_npu_interface import _flash_attn_backward
 
 
 def build_cann_causal_mask():
@@ -70,6 +77,12 @@ def build_cann_causal_mask():
 #        (window_left,window_right) (NPU-specific):
 #            A=[(-1,-1),(0,256),(59,571),(460,62)], B=[(536,462),(563,425),(746,16)]
 # kv 131072 is kept only in a few rows per mode, other rows demoted to 16383 for CI time
+_ASCEND950_D512 = pytest.mark.skipif(
+    "not torch_npu.npu.is_available() or 'Ascend950' not in torch_npu.npu.get_device_name()",
+    reason="Ascend950 D512 coverage",
+)
+
+
 test_cases = [
     # ================ 1) dense BSND (func): cache_mode=0, layout=BSND, non-varlen, num_splits=0 ================
     # data_type=float16, is_causal=False, cache_mode=0, layout=BSND, is_varied=False, num_splits=0
@@ -416,6 +429,46 @@ test_cases = [
     (torch.float16, 2, 6, 6, 16, 1024, 512, 0, 128, True, "BSND", False, -1, -1, 0, 0.0, False),
     (torch.bfloat16, 2, 6, 6, 64, 2048, 512, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
     (torch.float16, 1, 8, 1, 32, 4096, 512, 0, 128, True, "BSND", False, -1, -1, 0, 0.0, False),
+    pytest.param(
+        torch.float16,
+        1,
+        8,
+        8,
+        129,
+        513,
+        512,
+        0,
+        128,
+        False,
+        "BSND",
+        False,
+        64,
+        128,
+        1,
+        0.0,
+        False,
+        marks=_ASCEND950_D512,
+    ),
+    pytest.param(
+        torch.bfloat16,
+        2,
+        8,
+        2,
+        129,
+        1025,
+        512,
+        0,
+        128,
+        False,
+        "TND",
+        True,
+        -1,
+        -1,
+        1,
+        0.0,
+        False,
+        marks=_ASCEND950_D512,
+    ),
     # TND paged: decode / prefill / split-KV / MHA.
     (torch.float16, 2, 6, 3, 1, 1024, 512, 1, 128, True, "TND", True, -1, -1, 1, 0.0, False),
     (torch.bfloat16, 2, 6, 3, 16, 2048, 512, 1, 128, True, "TND", True, -1, -1, 1, 0.0, False),
@@ -448,13 +501,14 @@ def test_fa_kvcache_ops(
     num_splits,
     softcap,
     add_unused_qkv,
+    *,
+    seqused_k_as_int=False,
+    disable_scheduler_metadata=False,
 ):
 
     # num_splits>1 (active KV split) is currently only wired for paged KV + varlen-q (TND).
     name = torch_npu.npu.get_device_name() if torch_npu.npu.device_count() > 0 else ""
     is_950 = "Ascend950" in name
-    if head_size == 512 and is_950:
-        pytest.skip("head_dim=512 is supported only on Ascend910")
     if num_splits > 1 and not (cache_mode == 1 and layout == "TND"):
         pytest.skip("num_splits>1 requires paged KV cache and TND (varlen-q) layout")
     if not (1 <= head_size <= 256) and head_size != 512:
@@ -471,6 +525,9 @@ def test_fa_kvcache_ops(
         q_sequences, kv_sequences = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen, seed=1234)
     else:
         q_sequences = [q_seqlen] * batch_size
+        kv_sequences = [kv_seqlen] * batch_size
+    if seqused_k_as_int:
+        assert not add_unused_qkv
         kv_sequences = [kv_seqlen] * batch_size
     if not add_unused_qkv:
         used_q_lengths, used_k_lengths = q_sequences, kv_sequences
@@ -564,13 +621,17 @@ def test_fa_kvcache_ops(
             new_kv_seqlen_list = torch.tensor(new_kv_seqlen_list_cpu, dtype=torch.int32).npu()
     no_swa = window_size_left == -1 and window_size_right == -1
     dense_varlen = layout == "TND" and cache_mode == 0
-    bwd_supported = dense_varlen and num_splits <= 1 and (not is_950 or no_swa)
+    bwd_supported = (
+        dense_varlen and num_splits <= 1 and (not is_950 or (no_swa and head_size <= 256))
+    )
     cu_seqlens_k_for_api = new_kv_seqlen_list if dense_varlen else None
     max_seqlen_k_for_api = kv_seqlen if dense_varlen else None
     cache_seqlens_for_api = None if dense_varlen else kv_seqlen_list
     seqused_q = torch.tensor(used_q_lengths, dtype=torch.int32).npu() if add_unused_qkv else None
     if add_unused_qkv:
         cache_seqlens_for_api = torch.tensor(used_k_lengths, dtype=torch.int32).npu()
+    if seqused_k_as_int:
+        cache_seqlens_for_api = kv_seqlen
     out_out, softmax_lse, *rest = flash_attn_varlen_func(
         query,
         key_cache,
@@ -590,6 +651,7 @@ def test_fa_kvcache_ops(
         num_splits=num_splits,  # Can be tuned for speed
         pack_gqa=None,  # Can be tuned for speed
         return_lse=True,
+        disable_scheduler_metadata=disable_scheduler_metadata,
     )
     query_ref = query.detach().cpu()
     key_ref = key_cache.detach().cpu()
@@ -898,6 +960,293 @@ def test_flash_attn_func(
     assert_fa_close(dv_ag, dv_ref, dv_pt, name="dV")
 
 
+# head_size > 256 backward test parameters
+# Single-option parameters: fixed values
+# batch_size: [1]
+# window_size: [(-1, -1)], dropout_p: [0.0], deterministic: [False]
+
+# Two-option parameters
+# data_type: [torch.float16, torch.bfloat16]
+# is_causal: [False, True]
+
+# Multi-option parameters: grouped values
+# head_size: [256, 272, 304, 320, 384, 464, 512]; 256 is the bucket-boundary control,
+# 272/304/464 cover the 16-aligned (non-64-multiple) path above 256
+# num_heads,kv_heads: [(2,2), (4,2), (1,1)]
+# q_seqlen,kv_seqlen: [(128,128), (64,96), (127,129)]
+# softcap: [0.0, 30.0]
+# The forward path still caps head_size at 256, so out/lse come from the CPU
+# reference; the shared bwd entry covers BSND and TND (cu_seqlens given).
+bwd_headdim_cases = [
+    # data_type, batch_size, num_heads, kv_heads, q_seqlen, kv_seqlen, head_size, is_causal, softcap, case_name
+    (torch.float16, 1, 2, 2, 128, 128, 512, True, 0.0, "fp16-mha-causal"),
+    (torch.bfloat16, 1, 4, 2, 64, 96, 512, False, 30.0, "bf16-gqa-softcap"),
+    (torch.float16, 1, 1, 1, 127, 129, 512, True, 0.0, "fp16-tail"),
+    (torch.bfloat16, 1, 2, 2, 128, 128, 384, True, 0.0, "bf16-d384"),
+    (torch.float16, 1, 2, 2, 128, 128, 320, False, 0.0, "fp16-d320"),
+    (torch.float16, 1, 2, 2, 128, 128, 272, True, 0.0, "fp16-d272-align16"),
+    (torch.bfloat16, 1, 2, 2, 128, 128, 304, False, 0.0, "bf16-d304-align16"),
+    (torch.float16, 1, 2, 2, 128, 128, 464, True, 0.0, "fp16-d464-align16"),
+    (torch.float16, 1, 2, 2, 128, 128, 256, True, 0.0, "fp16-d256-control"),
+    (torch.bfloat16, 1, 2, 2, 128, 128, 512, True, 0.0, "bf16-d512-causal"),
+    (torch.float16, 1, 4, 2, 128, 128, 512, True, 0.0, "fp16-gqa-causal"),
+]
+
+
+def _bwd_headdim(
+    dout,
+    query,
+    key,
+    value,
+    out,
+    softmax_lse,
+    *,
+    is_causal,
+    softcap,
+    deterministic=False,
+    cu_q=None,
+    cu_k=None,
+    max_seqlen_q=None,
+    max_seqlen_k=None,
+):
+    """Run the shared bwd entry and return (dq, dk, dv)."""
+    return _flash_attn_backward(
+        query,
+        key,
+        value,
+        out,
+        dout,
+        softmax_lse,
+        softmax_scale=1.0 / (query.shape[-1] ** 0.5),
+        causal=is_causal,
+        softcap=softcap,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        deterministic=deterministic,
+    )
+
+
+def _skip_unless_ascend910():
+    name = torch_npu.npu.get_device_name() if torch_npu.npu.device_count() > 0 else ""
+    if "Ascend910" not in name and "Ascend950" not in name:
+        pytest.skip("head_size > 256 bwd coverage targets the Ascend910/950 backends")
+
+
+@pytest.mark.golden_api("flash_attn_func")
+@pytest.mark.parametrize(
+    "data_type, batch_size, num_heads, kv_heads, q_seqlen, kv_seqlen, head_size, is_causal, softcap, case_name",
+    bwd_headdim_cases,
+    ids=[c[-1] for c in bwd_headdim_cases],
+)
+def test_bwd_headdim_bsnd(
+    data_type,
+    batch_size,
+    num_heads,
+    kv_heads,
+    q_seqlen,
+    kv_seqlen,
+    head_size,
+    is_causal,
+    softcap,
+    case_name,
+):
+    _skip_unless_ascend910()
+    query, key, value, dout = make_attention_inputs(
+        (batch_size, q_seqlen, num_heads, head_size),
+        (batch_size, kv_seqlen, kv_heads, head_size),
+        (batch_size, kv_seqlen, kv_heads, head_size),
+        (batch_size, q_seqlen, num_heads, head_size),
+        data_type,
+        device="npu",
+    )
+    scale = 1.0 / (head_size**0.5)
+    query_ref = query.detach().cpu().requires_grad_(True)
+    key_ref = key.detach().cpu().requires_grad_(True)
+    value_ref = value.detach().cpu().requires_grad_(True)
+    atten_mask, _, _ = make_golden_attention_mask(q_seqlen, kv_seqlen, is_causal, -1, -1)
+
+    def reference_pair(query_ref, key_ref, value_ref, differentiable=False):
+        """Same post-processing as test_flash_attn_func; lets cached_autograd_grads rebuild the graph."""
+        out_ref, lse_ref, out_pt, lse_pt = ref_flash_attention_pair(
+            query_ref,
+            key_ref,
+            value_ref,
+            scale,
+            atten_mask,
+            data_type,
+            softcap,
+            differentiable=differentiable,
+        )
+        if atten_mask is not None:
+            fully_masked = atten_mask.all(dim=-1)
+            out_ref[:, fully_masked] = 0
+            out_pt[:, fully_masked] = 0
+            lse_ref[:, :, fully_masked] = torch.inf
+            lse_pt[:, :, fully_masked] = torch.inf
+        return out_ref, out_pt, lse_ref, lse_pt
+
+    golden_out_ref, golden_out_pt, golden_lse_ref, _ = reference_pair(query_ref, key_ref, value_ref)
+    # The reference out comes from permute(0, 2, 1, 3) and keeps last-dim stride 1,
+    # which the wrapper's maybe_contiguous does not fix; make it contiguous BSND explicitly.
+    dq, dk, dv = _bwd_headdim(
+        dout,
+        query,
+        key,
+        value,
+        golden_out_ref.npu().contiguous(),
+        golden_lse_ref.npu().contiguous(),
+        is_causal=is_causal,
+        softcap=softcap,
+    )
+    dq_ref, dk_ref, dv_ref, dq_pt, dk_pt, dv_pt = cached_autograd_grads(
+        os.environ.get("GOLDEN_CACHE_NODEID", "v4-func"),
+        (golden_out_ref, golden_out_pt),
+        (query_ref, key_ref, value_ref),
+        dout,
+        metadata={"version": 4, "kind": "bsnd-bwd-headdim"},
+        inputs={"query": query_ref, "key": key_ref, "value": value_ref, "dout": dout},
+        rebuild=reference_pair,
+    )
+    assert_fa_close(dq, dq_ref, dq_pt, softcap=softcap, name="dQ")
+    assert_fa_close(dk, dk_ref, dk_pt, softcap=softcap, name="dK")
+    assert_fa_close(dv, dv_ref, dv_pt, softcap=softcap, name="dV")
+
+
+# packed (TND) backward test parameters
+# softmax_lse uses the varlen (num_heads, total_q) layout with valid tokens only.
+# head_size: [512, 464]; 464 covers the 16-aligned tail path in packed layout.
+varlen_bwd_headdim_cases = [
+    # data_type, num_heads, kv_heads, seqlens_q, seqlens_k, head_size, is_causal, softcap, case_name
+    (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 512, True, 0.0, "fp16-d512-causal"),
+    (torch.bfloat16, 4, 2, [17, 47, 65], [31, 33, 65], 512, False, 30.0, "bf16-d512-gqa-softcap"),
+    (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 464, True, 0.0, "fp16-d464-align16"),
+]
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@pytest.mark.parametrize(
+    "data_type, num_heads, kv_heads, seqlens_q, seqlens_k, head_size, is_causal, softcap, case_name",
+    varlen_bwd_headdim_cases,
+    ids=[c[-1] for c in varlen_bwd_headdim_cases],
+)
+def test_varlen_bwd_headdim_tnd(
+    data_type, num_heads, kv_heads, seqlens_q, seqlens_k, head_size, is_causal, softcap, case_name
+):
+    _skip_unless_ascend910()
+    max_seqlen_q, max_seqlen_k = max(seqlens_q), max(seqlens_k)
+    cu_q = make_cu_seqlens(seqlens_q).npu()
+    cu_k = make_cu_seqlens(seqlens_k).npu()
+    query = make_packed_random_tensor(
+        seqlens_q, max_seqlen_q, num_heads, head_size, data_type, device="npu"
+    )
+    key = make_packed_random_tensor(
+        seqlens_k, max_seqlen_k, kv_heads, head_size, data_type, device="npu"
+    )
+    value = make_packed_random_tensor(
+        seqlens_k, max_seqlen_k, kv_heads, head_size, data_type, device="npu"
+    )
+    query_ref = query.detach().cpu().requires_grad_(True)
+    key_ref = key.detach().cpu().requires_grad_(True)
+    value_ref = value.detach().cpu().requires_grad_(True)
+    q_valid, _, atten_mask = make_padded_varlen_mask(
+        seqlens_q, seqlens_k, max_seqlen_q, max_seqlen_k, is_causal, -1, -1
+    )
+    scale = 1.0 / (head_size**0.5)
+
+    def reference_pair(query_ref, key_ref, value_ref, differentiable=False):
+        """Pad packed inputs to BSND for the reference, then gather valid tokens back."""
+        query_padded = pad_packed_tensor(query_ref, seqlens_q, max_seqlen_q)
+        key_padded = pad_packed_tensor(key_ref, seqlens_k, max_seqlen_k)
+        value_padded = pad_packed_tensor(value_ref, seqlens_k, max_seqlen_k)
+        out_ref, lse_ref, out_pt, lse_pt = ref_flash_attention_pair(
+            query_padded,
+            key_padded,
+            value_padded,
+            scale,
+            atten_mask,
+            data_type,
+            softcap,
+            q_seqlens=seqlens_q,
+            kv_seqlens=seqlens_k,
+            differentiable=differentiable,
+        )
+        fully_masked = atten_mask.all(dim=-1)
+        out_ref[fully_masked] = 0
+        out_pt[fully_masked] = 0
+        lse_ref = lse_ref.masked_fill(fully_masked[:, None, :], torch.inf)
+        lse_pt = lse_pt.masked_fill(fully_masked[:, None, :], torch.inf)
+        return (
+            out_ref[q_valid],
+            out_pt[q_valid],
+            lse_ref.permute(0, 2, 1)[q_valid].transpose(0, 1),
+            lse_pt.permute(0, 2, 1)[q_valid].transpose(0, 1),
+        )
+
+    golden_out_ref, golden_out_pt, golden_lse_ref, _ = reference_pair(query_ref, key_ref, value_ref)
+    dout = make_random_tensor(golden_out_ref.shape, data_type, low=-0.5, high=0.5, device="npu")
+    dq, dk, dv = _bwd_headdim(
+        dout,
+        query,
+        key,
+        value,
+        golden_out_ref.npu().contiguous(),
+        golden_lse_ref.npu().contiguous(),
+        is_causal=is_causal,
+        softcap=softcap,
+        cu_q=cu_q,
+        cu_k=cu_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+    )
+    dq_ref, dk_ref, dv_ref, dq_pt, dk_pt, dv_pt = cached_autograd_grads(
+        os.environ.get("GOLDEN_CACHE_NODEID", "v4-varlen"),
+        (golden_out_ref, golden_out_pt),
+        (query_ref, key_ref, value_ref),
+        dout,
+        metadata={"version": 4, "kind": "varlen-bwd-headdim"},
+        inputs={"query": query_ref, "key": key_ref, "value": value_ref, "dout": dout},
+        rebuild=reference_pair,
+    )
+    assert_fa_close(dq, dq_ref, dq_pt, softcap=softcap, name="dQ")
+    assert_fa_close(dk, dk_ref, dk_pt, softcap=softcap, name="dK")
+    assert_fa_close(dv, dv_ref, dv_pt, softcap=softcap, name="dV")
+
+
+def _bwd_headdim_invalid_inputs(head_size=512):
+    """Zero inputs for host-side validation only; no real computation is triggered."""
+    shape = (1, 16, 1, head_size)
+    query = torch.zeros(shape, dtype=torch.float16, device="npu")
+    key, value = torch.zeros_like(query), torch.zeros_like(query)
+    out, dout = torch.zeros_like(query), torch.zeros_like(query)
+    softmax_lse = torch.zeros((1, 1, 16), dtype=torch.float32, device="npu")
+    return dout, query, key, value, out, softmax_lse
+
+
+def test_bwd_headdim_rejects_deterministic():
+    _skip_unless_ascend910()
+    with pytest.raises(RuntimeError, match=r"deterministic.*(?:head dimension|headdim) > 256"):
+        _bwd_headdim(
+            *_bwd_headdim_invalid_inputs(), is_causal=False, softcap=0.0, deterministic=True
+        )
+
+
+def test_bwd_headdim_rejects_above_512():
+    _skip_unless_ascend910()
+    with pytest.raises(RuntimeError, match=r"(?:head dimension|headdim) must be in \(0, 512\]"):
+        _bwd_headdim(*_bwd_headdim_invalid_inputs(513), is_causal=False, softcap=0.0)
+
+
+def test_bwd_headdim_rejects_unequal():
+    _skip_unless_ascend910()
+    dout, query, _, _, out, softmax_lse = _bwd_headdim_invalid_inputs()
+    key = torch.zeros((1, 16, 1, 256), dtype=torch.float16, device="npu")
+    value = torch.zeros_like(key)
+    with pytest.raises(RuntimeError, match="query and key must have the same head dimension"):
+        _bwd_headdim(dout, query, key, value, out, softmax_lse, is_causal=False, softcap=0.0)
+
+
 # flash_attn_varlen_func test parameters (Ascend950 head_dim<=256 coverage, NPU only)
 # Single-option parameters: fixed values
 # data_type: [torch.bfloat16]
@@ -1086,6 +1435,46 @@ def test_fa_kvcache_ops_with_hd_le_256(
         num_splits,
         softcap=softcap,
         add_unused_qkv=False,
+    )
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@pytest.mark.parametrize("data_type", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["BSND", "TND"])
+@pytest.mark.parametrize("host_tiling", [False, True])
+@pytest.mark.parametrize(
+    "batch_size,q_seqlen,kv_seqlen,head_size",
+    [
+        (1, 129, 257, 64),
+        (2, 129, 257, 128),
+        (2, 257, 65, 256),
+    ],
+)
+def test_fa_kvcache_ops_scalar_seqused_k(
+    data_type, layout, host_tiling, batch_size, q_seqlen, kv_seqlen, head_size
+):
+    if "Ascend950" not in torch_npu.npu.get_device_name():
+        pytest.skip("Ascend950 only")
+    test_fa_kvcache_ops(
+        data_type=data_type,
+        batch_size=batch_size,
+        num_heads=4,
+        kv_heads=1,
+        q_seqlen=q_seqlen,
+        kv_seqlen=kv_seqlen,
+        head_size=head_size,
+        cache_mode=0,
+        block_size=128,
+        is_causal=False,
+        layout=layout,
+        is_varied=layout == "TND" and batch_size > 1,
+        window_size_left=31,
+        window_size_right=17,
+        num_splits=0,
+        softcap=0.0,
+        add_unused_qkv=False,
+        seqused_k_as_int=True,
+        disable_scheduler_metadata=host_tiling,
     )
 
 
@@ -1290,6 +1679,100 @@ def test_combine_return_lse_false_and_inplace():
     cast_ref = out_ref.to(torch.bfloat16)
     cast_err = (cast_ref.float() - out_ref).abs().max().item()
     assert (result.float() - out_ref).abs().max().item() <= 2.0 * cast_err + 1e-3
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_combine_nonfinite_out_partial_preserves_ieee_special(sign):
+    num_splits, batch, seqlen, heads, head_dim = 2, 1, 8, 2, 64
+    out_partial = torch.randn(
+        num_splits,
+        batch,
+        seqlen,
+        heads,
+        head_dim,
+        device="npu",
+        dtype=torch.float32,
+    )
+    out_partial[0, 0, 0, 0, 0] = sign * float("inf")
+    lse_partial = torch.randn(
+        num_splits,
+        batch,
+        heads,
+        seqlen,
+        device="npu",
+        dtype=torch.float32,
+    ).transpose(-1, -2)
+
+    out, lse = flash_attn_combine(out_partial, lse_partial, out_dtype=torch.bfloat16)
+    out_ref, lse_ref = _combine_ref(out_partial, lse_partial)
+    torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(
+        out.float(),
+        out_ref.to(torch.bfloat16).float(),
+        atol=1e-3,
+        rtol=1e-3,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("special_lse", [float("inf"), float("nan")])
+def test_combine_nonfinite_lse_masks_weights_and_preserves_lse(special_lse):
+    num_splits, batch, seqlen, heads, head_dim = 2, 1, 8, 2, 64
+    out_partial = torch.randn(
+        num_splits,
+        batch,
+        seqlen,
+        heads,
+        head_dim,
+        device="npu",
+        dtype=torch.float32,
+    )
+    lse_partial = torch.randn(
+        num_splits,
+        batch,
+        heads,
+        seqlen,
+        device="npu",
+        dtype=torch.float32,
+    ).transpose(-1, -2)
+    lse_partial[0, 0, 0, 0] = special_lse
+
+    out, lse = flash_attn_combine(out_partial, lse_partial, out_dtype=torch.bfloat16)
+    out_ref, lse_ref = _combine_ref(out_partial, lse_partial)
+    torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-4, equal_nan=True)
+    torch.testing.assert_close(
+        out.float(),
+        out_ref.to(torch.bfloat16).float(),
+        atol=1e-3,
+        rtol=1e-3,
+        equal_nan=True,
+    )
+
+
+def test_combine_head_dim_zero_still_writes_lse():
+    num_splits, batch, seqlen, heads = 2, 1, 8, 3
+    out_partial = torch.empty(
+        num_splits,
+        batch,
+        seqlen,
+        heads,
+        0,
+        device="npu",
+        dtype=torch.float32,
+    )
+    lse_partial = torch.randn(
+        num_splits,
+        batch,
+        seqlen,
+        heads,
+        device="npu",
+        dtype=torch.float32,
+    )
+
+    out, lse = flash_attn_combine(out_partial, lse_partial, out_dtype=torch.bfloat16)
+    assert out.shape == (batch, seqlen, heads, 0)
+    assert out.numel() == 0
+    torch.testing.assert_close(lse, torch.logsumexp(lse_partial, dim=0), atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("data_type", [torch.float16, torch.bfloat16])
@@ -1804,3 +2287,91 @@ def test_v4_bnsd_flash_attn_func(
     assert tuple(out.shape) == (batch, q_seqlen, num_heads, head_size)
     assert_fa_close(out, out_ref, out_pt, name="v4_bnsd_func_out")
     assert_fa_close(lse, lse_ref, lse_pt, name="v4_bnsd_lse")
+
+
+# --- MLA (Multi-head Latent Attention) simple gate cases ---------------------
+# Ascend910 only; Ascend950 does not support MLA.
+_NPU_910 = torch_npu.npu.is_available() and "Ascend910" in torch_npu.npu.get_device_name()
+skip_unless_910_mla = pytest.mark.skipif(not _NPU_910, reason="MLA is Ascend910 only")
+
+# form, data_type, batch, q_seqlen, kv_seqlen, num_heads, kv_heads,
+# head_size_qk, head_size_v, is_causal
+#   prefill (unabsorbed): q/k head dim 192, v head dim 128
+#   decode  (absorbed)  : q head dim 64 (rope) + qv head dim 512 (nope),
+#                         k head dim 64, v head dim 512, kv_heads == 1
+mla_cases = [
+    ("prefill", torch.bfloat16, 1, 198, 198, 32, 32, 192, 128, True),
+    ("decode", torch.bfloat16, 1, 1, 1025, 32, 1, 64, 512, False),
+]
+
+
+def _mla_inputs(case, seed=2026):
+    form, data_type, batch, sq, sk, heads, heads_k, dq, dv, _ = case
+    gen = torch.Generator().manual_seed(seed)
+
+    def rnd(shape):
+        return make_random_tensor(shape, data_type, generator=gen, device="npu")
+
+    q = rnd((batch, sq, heads, dq))
+    k = rnd((batch, sk, heads_k, dq))
+    v = rnd((batch, sk, heads_k, dv))
+    qv = rnd((batch, sq, heads, dv)) if form == "decode" else None
+    return q, k, v, qv
+
+
+def _mla_scale(case):
+    form, _, _, _, _, _, _, dq, dv, _ = case
+    return (dq + (dv if form == "decode" else 0)) ** -0.5
+
+
+def _mla_golden(case, q, k, v, qv, scale):
+    form, data_type, _, sq, sk, _, _, _, _, is_causal = case
+    q_cpu = q.contiguous().cpu()
+    k_cpu = k.contiguous().cpu()
+    v_cpu = v.contiguous().cpu()
+    if form == "decode":
+        # absorbed score = scale * (q @ k^T + qv @ v^T): merge into a 576-wide
+        # q/k pair so the plain prefill reference applies unchanged.
+        q_cpu = torch.cat([q_cpu, qv.contiguous().cpu()], dim=-1)
+        k_cpu = torch.cat([k_cpu, v_cpu], dim=-1)
+    mask, _, _ = make_golden_attention_mask(sq, sk, is_causal, -1, -1)
+    return ref_flash_attention_pair(q_cpu, k_cpu, v_cpu, scale, mask, data_type, 0.0)
+
+
+@pytest.mark.golden_api("flash_attn_func")
+@skip_unless_910_mla
+@pytest.mark.parametrize("case", mla_cases, ids=["mla_prefill", "mla_decode"])
+def test_v4_mla_flash_attn_func(case):
+    _, _, batch, sq, _, heads, _, _, dv, is_causal = case
+    scale = _mla_scale(case)
+    q, k, v, qv = _mla_inputs(case)
+    out_ref, _, out_pt, _ = _mla_golden(case, q, k, v, qv, scale)
+
+    out = flash_attn_func(q, k, v, qv=qv, softmax_scale=scale, causal=is_causal)
+    assert tuple(out.shape) == (batch, sq, heads, dv)
+    assert_fa_close(out, out_ref, out_pt, name="v4_mla_func_out")
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@skip_unless_910_mla
+@pytest.mark.parametrize("case", mla_cases, ids=["mla_prefill", "mla_decode"])
+def test_v4_mla_flash_attn_varlen_func(case):
+    _, _, _, sq, sk, heads, _, _, dv, is_causal = case
+    scale = _mla_scale(case)
+    q, k, v, qv = _mla_inputs(case)
+    out_ref, _, out_pt, _ = _mla_golden(case, q, k, v, qv, scale)
+
+    out = flash_attn_varlen_func(
+        q[0],
+        k[0],
+        v[0],
+        qv=None if qv is None else qv[0],
+        cu_seqlens_q=make_cu_seqlens([sq]).npu(),
+        cu_seqlens_k=make_cu_seqlens([sk]).npu(),
+        max_seqlen_q=sq,
+        max_seqlen_k=sk,
+        softmax_scale=scale,
+        causal=is_causal,
+    )
+    assert tuple(out.shape) == (sq, heads, dv)
+    assert_fa_close(out, out_ref[0], out_pt[0], name="v4_mla_varlen_out")

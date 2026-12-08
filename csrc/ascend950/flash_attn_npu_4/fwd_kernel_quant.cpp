@@ -1,13 +1,15 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * This file is a part of the CANN Open Software.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #include "catlass/catlass.hpp"
 #include "catlass/arch/arch.hpp"
@@ -142,9 +144,12 @@ class FAIKernel950 {
         AscendC::GlobalTensor<float> gLse;
         gLse.SetGlobalBuffer((__gm__ float*)params.lse);
         AscendC::GlobalTensor<float> gPartialLse;
-        gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
         AscendC::GlobalTensor<float> gPartialO;
-        gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
+        flashDecodeFlag_ = faiTilingData->flashDecodeFlag != 0U && runtime.allowFlashDecode != 0U;
+        if (flashDecodeFlag_) {
+            gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
+            gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
+        }
 #ifdef __DAV_VEC__
         const bool hasQDescale = params.qDescale != nullptr;
         const bool hasKDescale = params.kDescale != nullptr;
@@ -165,6 +170,7 @@ class FAIKernel950 {
         // tiling data
 
         batch_ = faiTilingData->batch;
+        qL1BufNum_ = faiTilingData->qL1BufNum == 2U ? 2U : 1U;
         qHeads_ = faiTilingData->numHeads;
         kvHeads_ = faiTilingData->kvHeads;
         firstBatchTaskNum_ = faiTilingData->firstBatchTaskNum;
@@ -176,7 +182,6 @@ class FAIKernel950 {
         numBlocks_ = runtime.numBlocks;
         windowSizeLeft_ = runtime.windowSizeLeft;
         windowSizeRight_ = runtime.windowSizeRight;
-        flashDecodeFlag_ = faiTilingData->flashDecodeFlag != 0U && runtime.allowFlashDecode != 0U;
         fdCombineTaskNum_ = faiTilingData->fdCombineTaskNum;
         fdRowCapacity_ = faiTilingData->fdRowCapacity;
         fdLseSubStride_ = faiTilingData->fdLseSubStride;
@@ -291,6 +296,7 @@ class FAIKernel950 {
             taskStep = 1U;
         }
         uint32_t pipelineTileBase = 0U;
+        uint32_t taskSeq = 0U;
         uint64_t pipelineL0AStageBase = 0U;
         uint64_t pipelineL0BStageBase = 0U;
         for (uint32_t taskIdx = taskBegin; taskIdx < taskEnd; taskIdx += taskStep) {
@@ -423,12 +429,12 @@ class FAIKernel950 {
                     const int64_t leftOrigin = seqDiff - windowSizeLeft_;
                     windowSizeLeftStartLen = qBlockBase + leftOrigin;
                     windowSizeLeftEndLen = windowSizeLeftStartLen + qSBlockSize;
-                    const int64_t firstKey = AscendC::Std::min(kvLength,
-                        AscendC::Std::max(int64_t{0}, windowSizeLeftStartLen));
+                    const int64_t firstKey =
+                        AscendC::Std::min(kvLength, AscendC::Std::max(int64_t{0}, windowSizeLeftStartLen));
                     kvStart = static_cast<uint32_t>(firstKey) / kvBaseTile_;
                     if (windowSizeLeftEndLen > kvLength) {
-                        delStartRow = static_cast<int32_t>(AscendC::Std::min(qLength,
-                            AscendC::Std::max(int64_t{0}, kvLength - leftOrigin)));
+                        delStartRow = static_cast<int32_t>(
+                            AscendC::Std::min(qLength, AscendC::Std::max(int64_t{0}, kvLength - leftOrigin)));
                     }
                 }
                 if (!notNextMask) {
@@ -436,12 +442,12 @@ class FAIKernel950 {
                     windowSizeRightStartLen = qBlockBase + rightOrigin;
                     // Exclusive upper bound for the last Q row in this tile.
                     windowSizeRightEndLen = windowSizeRightStartLen + qSBlockSize;
-                    const int64_t endKey = AscendC::Std::min(kvLength,
-                        AscendC::Std::max(int64_t{0}, windowSizeRightEndLen));
+                    const int64_t endKey =
+                        AscendC::Std::min(kvLength, AscendC::Std::max(int64_t{0}, windowSizeRightEndLen));
                     noSkipKvS = static_cast<uint32_t>(endKey);
                     if (windowSizeRightStartLen < 0) {
-                        delEndRow = static_cast<int32_t>(AscendC::Std::min(qLength,
-                            AscendC::Std::max(int64_t{0}, -rightOrigin)));
+                        delEndRow = static_cast<int32_t>(
+                            AscendC::Std::min(qLength, AscendC::Std::max(int64_t{0}, -rightOrigin)));
                     }
                 }
                 kvSLoopNum = static_cast<uint32_t>(CeilDiv(noSkipKvS, static_cast<int64_t>(kvBaseTile_)));
@@ -489,6 +495,9 @@ class FAIKernel950 {
                 }
             }
             const uint32_t kvSLoopCount = kvSplitEnd - kvSplitStart;
+            if (kvSLoopCount == 0U) {
+                continue;
+            }
 
 #ifdef __DAV_CUBE__
             uint32_t qShapeCol = strideQ;
@@ -497,8 +506,9 @@ class FAIKernel950 {
             auto gmQLayoutTla = tla::MakeLayout<ElementQ, LayoutQ>(qShapeCol, qBaseTile_);
             auto gmQTensorTla = tla::MakeTensor(gQ[gmOffsetQ], gmQLayoutTla, Arch::PositionGM{});
 
+            const Gemm::Block::QueryL1Slot qSlot{taskSeq & (qL1BufNum_ - 1U)};
             GemmCoord actualBlockShapeQ{rowNum, embed_, 0};
-            blockMmadQK.loadQGM(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride);
+            blockMmadQK.loadQGM(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride, qSlot);
             uint32_t kShapeRow = 0;
             if constexpr (kvcacheType == CacheMode::pagedCache) {
                 kShapeRow = numBlocks_ * blockSize_;
@@ -543,9 +553,9 @@ class FAIKernel950 {
                         (flashDecodeFlag_ != 0U ? pipelineL0BStageBase : 0U);
                     blockMmadQK(gmKTensorTla, ubSTensorTla, gBlockTable[blockBOffset], actualBlockShapeQK, blockSize_,
                                 kvSTileIdx, kvSTileRelIdx, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0, 0, 0, qSBlockSize,
-                                qNBlockSize, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages);
+                                qNBlockSize, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages, qSlot);
                     if (kvSTileRelIdx == kvSLoopCount - 1U) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(qSlot.FreeEvent());
                     }
 #endif
                     uint32_t l1PBufId = pipelineTileSeq % pL1BufNum_;
@@ -618,6 +628,7 @@ class FAIKernel950 {
 #endif
                 }
             }
+            ++taskSeq;
             pipelineTileBase += kvSLoopCount;
             pipelineL0AStageBase += static_cast<uint64_t>(kvSLoopCount) * (qkL0ATotalStages_ + pvL0ATotalStages_);
             pipelineL0BStageBase += static_cast<uint64_t>(kvSLoopCount) * (qkL0BTotalStages_ + pvL0BTotalStages_);
@@ -644,6 +655,9 @@ class FAIKernel950 {
         // same core sync between pipes
         // Query
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+        if (qL1BufNum_ == 2U) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(Gemm::Block::QueryL1Slot::PONG_EVENT);
+        }
         // Key
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
@@ -707,6 +721,9 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
         // same core sync between pipes
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+        if (qL1BufNum_ == 2U) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(Gemm::Block::QueryL1Slot::PONG_EVENT);
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
@@ -834,7 +851,7 @@ class FAIKernel950 {
     static constexpr uint32_t pvL1TileN_ = embedV_;
     static constexpr uint32_t pvL1TileKLeft_ = kvBaseTile_;
     static constexpr uint32_t pvL1TileKRight_ = kvBaseTile_;
-    static constexpr uint32_t qL1BufNum_ = 1;
+    uint32_t qL1BufNum_;
     static constexpr uint32_t kL1BufNum_ = 2;
     static constexpr uint32_t vL1BufNum_ = 2;
     static constexpr uint32_t pL1BufNum_ = 3;
@@ -854,10 +871,13 @@ class FAIKernel950 {
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
           MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
-CATLASS_GLOBAL void FAInferDnQuant(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
-                                   GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
-                                   GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, FAInferRuntimeData runtime,
-                                   GM_ADDR qDescale, GM_ADDR kDescale, GM_ADDR vDescale, int64_t kvSeqlenAllocated)
+// SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
+// concurrent streams running other sync kernels can deadlock on core allocation.
+__schedmode__(1) CATLASS_GLOBAL
+    void FAInferDnQuant(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
+                        GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
+                        GM_ADDR workspace, GM_ADDR tiling, FAInferRuntimeData runtime, GM_ADDR qDescale,
+                        GM_ADDR kDescale, GM_ADDR vDescale, int64_t kvSeqlenAllocated)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;

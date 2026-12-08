@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
@@ -88,9 +94,10 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pageStride = stride;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, uint32_t nDyn, uint32_t kDyn,
-                                uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0, uint32_t vStages = 1U,
-                                uint32_t vSegLen = 0U, uint32_t vSliceWidth = 0U, uint32_t ndCopyBufAddr = 0U)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
+                                uint32_t l1BufAddrStart = 0, uint32_t vStages = 1U, uint32_t vSegLen = 0U,
+                                uint32_t vSliceWidth = 0U, uint32_t ndCopyBufAddr = 0U)
     {
         maxKVStackLen = KVStackLen;
         // Allocate L1 memory space
@@ -116,8 +123,9 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         }
     }
 
-    __aicore__ inline void initCompactDecode(Arch::Resource<ArchTag>& resource, uint32_t pRows, uint32_t stackLen,
-                                             uint32_t pBufAddr, uint32_t vBufAddr)
+    template <class Resource>
+    __aicore__ inline void initCompactDecode(Resource& resource, uint32_t pRows, uint32_t stackLen, uint32_t pBufAddr,
+                                             uint32_t vBufAddr)
     {
         (void)pRows;
         compactDecodePV = true;
@@ -161,8 +169,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                        uint32_t& blockSize)
     {
         uint32_t blockTableId = gBlockTable.GetValue(nowNIdx);
-        kOffset = static_cast<uint64_t>(blockTableId) * pageStride +
-                  static_cast<uint64_t>(blockStartOffset) * strideKV;
+        kOffset = static_cast<uint64_t>(blockTableId) * pageStride + static_cast<uint64_t>(blockStartOffset) * strideKV;
     }
 
     __aicore__ inline void setBlockParam(uint32_t stackSeqTile, uint32_t& blockStart, uint32_t& blockEnd,
@@ -198,7 +205,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                       AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
                                       uint64_t cacheRowBase = 0,
                                       AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
-                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0)
+                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, bool firstSegment = true)
     {
         (void)doCopyback;
         (void)gBCache;
@@ -219,7 +226,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         if (embed > EMBED_SPLIT_SIZE * 2U) {
             headDimSplitPV(gA, gB, gC, gBlockTable, layoutA, layoutB, layoutC, actualOriShape, nIdx, nLoop, blockSize,
                            kvSeqlen, strideKV, blockStackNum, softmaxFlag, doCopyback, gBCache, cacheRowBase,
-                           gCacheTable, cachePageSize, cacheTableBase);
+                           gCacheTable, cachePageSize, cacheTableBase, firstSegment);
             return;
         }
         GemmCoord actualShape{rowNum, embed, 0};
@@ -285,7 +292,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     auto layoutTileA = layoutA.GetTileLayout(MakeCoord(mL1Actual, kL1Actual));
                     LayoutAInL1 layoutAInL1 = LayoutAInL1::template MakeLayout<ElementA>(mL1Actual, kL1Actual);
                     // Delay P-ready until the first GM -> L1 load to overlap scalar setup.
-                    if (nL1Idx == 0U && mL1Idx == 0U && kL1Idx == 0U) {
+                    if (firstSegment && nL1Idx == 0U && mL1Idx == 0U && kL1Idx == 0U) {
                         Arch::CrossCoreWaitFlag(softmaxFlag);
                     }
                     copyGmToL1A(l1ATensor[l1PPingPongFlag], gmTileA, layoutAInL1, layoutTileA);
@@ -360,7 +367,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     AscendC::DataCopyParams ndStoreParams(segLen, embed / BLOCK_SIZE, 0,
                                                           strideKV / BLOCK_SIZE - embed / BLOCK_SIZE);
                     AscendC::DataCopy(appendGBCache[static_cast<uint64_t>(pageId) * pageStride +
-                                                           static_cast<uint64_t>(pageOff) * strideKV],
+                                                    static_cast<uint64_t>(pageOff) * strideKV],
                                       l1BTensor[0][segSrc * embed], ndStoreParams);
                     segSrc += segLen;
                 }
@@ -438,7 +445,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 AscendC::DataCopyParams ndStoreParams(segLen, nSliceLen / BLOCK_SIZE, 0,
                                                       strideKV / BLOCK_SIZE - nSliceLen / BLOCK_SIZE);
                 AscendC::DataCopy(appendGBCache[static_cast<uint64_t>(pageId) * pageStride +
-                                                       static_cast<uint64_t>(pageOff) * strideKV + srcCol],
+                                                static_cast<uint64_t>(pageOff) * strideKV + srcCol],
                                   ndCopyTensor[segSrc * nSliceLen], ndStoreParams);
                 segSrc += segLen;
             }
@@ -453,7 +460,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                    uint32_t& blockSize, uint32_t kvSeqlen, uint32_t strideKV, uint32_t blockStackNum,
                    Arch::CrossCoreFlag softmaxFlag, bool doCopyback, AscendC::GlobalTensor<ElementB> gBCache,
                    uint64_t cacheRowBase, AscendC::GlobalTensor<int32_t> gCacheTable, uint32_t cachePageSize,
-                   uint32_t cacheTableBase)
+                   uint32_t cacheTableBase, bool firstSegment = true)
     {
         (void)nLoop;
         (void)kvSeqlen;
@@ -548,7 +555,9 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             return;
         }
 
-        Arch::CrossCoreWaitFlag(softmaxFlag);
+        if (firstSegment) {
+            Arch::CrossCoreWaitFlag(softmaxFlag);
+        }
 
         // Mirror the <=256 PV schedule: the head-dim output slice is the outer
         // loop, and every P tile / L0 slot comes from the shared pingPongState

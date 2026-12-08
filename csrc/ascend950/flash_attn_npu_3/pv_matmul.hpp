@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 /**
  * @brief matmul implementation for single p&v base tile
@@ -92,6 +98,8 @@ enum class CacheLayout : uint8_t {
 
 #endif
 ////////////////////////////////////////////////////////////////////
+#include "fused_copy.hpp"
+
 namespace Catlass::Gemm::Block {
 struct BlockMmadPVTileHelper {
     uint32_t pvL1TileM;
@@ -235,13 +243,15 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     }
 
     template <class TensorB, class TensorC>
-    __aicore__ inline void operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
-                                      GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx,
-                                      uint32_t pipelineTileSeq, uint32_t kvSeqlenTriDown, uint32_t kvHeads,
-                                      uint32_t kvNumTokens, uint32_t kvSBaseTile, uint32_t isShrink,
-                                      uint32_t globalWindowSize, uint32_t localWindowSize,
-                                      Arch::CrossCoreFlag softmaxReadyFlag, Arch::CrossCoreFlag pvReadyFlag,
-                                      uint64_t prefixSumL0AStages, uint64_t prefixSumL0BStages)
+    __aicore__ inline void
+    operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
+               GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx, uint32_t pipelineTileSeq,
+               uint32_t kvSeqlenTriDown, uint32_t kvHeads, uint32_t kvNumTokens, uint32_t kvSBaseTile,
+               uint32_t isShrink, uint32_t globalWindowSize, uint32_t localWindowSize,
+               Arch::CrossCoreFlag softmaxReadyFlag, Arch::CrossCoreFlag pvReadyFlag, uint64_t prefixSumL0AStages,
+               uint64_t prefixSumL0BStages, bool d512PieceDelivery = false, uint32_t pL1Offset = 0U,
+               uint32_t rowOffset = 0U, uint32_t totalRows = 0U, bool firstSegment = true, bool lastSegment = true,
+               uint32_t segIdx = 0U, uint32_t segTotal = 1U, bool waitSoftmaxReady = true, bool releaseSoftmax = true)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
         CopyL0CToDst copyL0CToDst;
@@ -254,7 +264,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t curBaseTileSize = actualOriShape[2];
         uint32_t kvTileStart = kvSTileIdx * kvSBaseTile;
 
-        uint32_t l1BBufId = pipelineTileSeq % l1BBufNum;
+        // Segments of one KV tile must cycle through the V buffers, otherwise
+        // every segment's GM->L1 copy waits for the previous segment's L1->L0
+        // consumption and the fused segments degrade to a serial chain.
+        uint32_t l1BBufId = (pipelineTileSeq * segTotal + segIdx) % l1BBufNum;
         uint32_t l1BEventId = l1BBufId + 3;
         uint32_t l1ABufId = pipelineTileSeq % l1ABufNum;
 
@@ -266,7 +279,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             pKvStride = RoundUp(curBaseTileSize, 2 * C0_ELEMS);
         }
         auto l1ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL1A>(rowNum, pKvStride);
-        auto l1ATensorTla = tla::MakeTensor(l1ATensor[l1ABufId], l1ALayoutTla, Arch::PositionL1{});
+        auto l1ATensorTla = tla::MakeTensor(l1ATensor[l1ABufId][pL1Offset], l1ALayoutTla, Arch::PositionL1{});
         // load V full base tile to L1 before crossCoreSync
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
 
@@ -415,7 +428,8 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
         // fwd crossCoreSync from online sm to pv
-        WaitCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
+        if (firstSegment && waitSoftmaxReady)
+            WaitCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
         // P full base tile already on L1
         uint32_t mL0LoopNum = CeilDiv(rowNum, L0_TILE_M);
         uint32_t nL0LoopNum = CeilDiv(embed, L0_TILE_N);
@@ -490,7 +504,8 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
                     // reverse crossCoreSync for P
                     if ((mL0Itr == mL0LoopNum - 1) && (nL0Itr == nL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
-                        SetCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
+                        if (lastSegment && releaseSoftmax)
+                            SetCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
                     }
 
                     bool initMmad = (kL0Itr == 0);
@@ -509,8 +524,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 }
             }
             // fixpipe
-            if (nL0Itr == 0) {
-                // reverse crossCoreSync, do fixPipe only after ubCTensor is fully released
+            if (firstSegment && (nL0Itr == 0 || d512PieceDelivery)) {
+                // D512 reuses the single LO slot for each 128-column piece;
+                // otherwise the first segment waits once before writing O-tmp.
+
                 WaitCrossCoreSync<4, PIPE_FIX>(pvReadyFlag);
             }
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventId);
@@ -519,10 +536,16 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             // rounded up by 8 and splited in half to each AIV
             // valid rows in AIV0: [0, mFixPAligned8 / 2 - 1]
             // valid rows in AIV1: [mFixPAligned8 / 2, rowNum - 1]
-            if constexpr (!ENABLE_DN_) {
+            if (totalRows != 0U) {
+                CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * L0_TILE_N,
+                                     l0TileNPhysical);
+            } else if constexpr (!ENABLE_DN_) {
                 uint32_t mFixPAligned8 = RoundUp(rowNum, 8);
-                auto ubCTensorTlaTile = GetTile(ubCTensor, tla::MakeCoord(0, nL0Itr * L0_TILE_N),
-                                                tla::MakeShape(mFixPAligned8, l0TileNPhysical));
+                // D512 LO column offset is always 0; legacy buffers append
+                // pieces side by side in one embedV-wide LO.
+                auto ubCTensorTlaTile =
+                    GetTile(ubCTensor, tla::MakeCoord(0, d512PieceDelivery ? 0U : nL0Itr * L0_TILE_N),
+                            tla::MakeShape(mFixPAligned8, l0TileNPhysical));
                 copyL0CToDst(ubCTensorTlaTile, l0CTensorTla);
             } else {
                 uint32_t mFixPAligned32 = RoundUp(rowNum, 32);
@@ -533,9 +556,16 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 copyL0CToDst(ubCTensorTlaTile, l0CTensorTlaTile);
             }
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventId);
+            if (d512PieceDelivery && lastSegment) {
+                // One ready per completed piece, after all its KV-head segments;
+                // the whole-block ready must not be re-emitted after the loop.
+                SetCrossCoreSync<4, PIPE_FIX>(pvReadyFlag);
+            }
         }
         // crossCoreSync after all fixPipe move
-        SetCrossCoreSync<4, PIPE_FIX>(pvReadyFlag);
+        if (lastSegment && !d512PieceDelivery) {
+            SetCrossCoreSync<4, PIPE_FIX>(pvReadyFlag);
+        }
     }
 
   protected:

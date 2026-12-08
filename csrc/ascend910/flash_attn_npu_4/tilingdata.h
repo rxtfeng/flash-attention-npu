@@ -1,8 +1,4 @@
-/**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef FLASH_ATTENTION_REGULAR_H
 #define FLASH_ATTENTION_REGULAR_H
@@ -49,7 +45,11 @@ struct FAInferStaticTilingData {
     uint64_t workSpaceSize;
     uint64_t padding1;
     uint64_t padding2;
-    uint32_t padding3;
+    // fuseTask reuses the former padding3 slot, so the struct size is unchanged.
+    uint32_t fusedTask;
+    // P0 (G2): per-batch KV-split budget sunk by the host for the absorbed-MLA
+    // decode gemv kernel; tasks re-derived on device; 2336-byte ABI unchanged.
+    uint32_t nsplitPerBatch;
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;
     uint32_t totalSplitNodeNum;
@@ -58,6 +58,14 @@ struct FAInferStaticTilingData {
     uint32_t numSplits;
     coreNode coreInfo[25];
     splitNode splitInfo[25];
+    uint32_t fusedNormQBlocks;
+    uint32_t fusedNormHeadTile;
+    uint32_t fusedNormHeadBlocks;
+    uint32_t fusedNormTasks;
+    uint32_t fusedTailRows;
+    uint32_t fusedTailHeadTile;
+    uint32_t fusedTailHeadBlocks;
+    uint32_t fusedTotalTasks;
 
     uint32_t get_numHeads() const
     {
@@ -123,9 +131,45 @@ struct FAInferStaticTilingData {
     {
         return padding2;
     }
-    uint32_t get_padding3() const
+    uint32_t get_fusedTask() const
     {
-        return padding3;
+        return fusedTask;
+    }
+    uint32_t get_fusedNormQBlocks() const
+    {
+        return fusedNormQBlocks;
+    }
+    uint32_t get_fusedNormHeadTile() const
+    {
+        return fusedNormHeadTile;
+    }
+    uint32_t get_fusedNormHeadBlocks() const
+    {
+        return fusedNormHeadBlocks;
+    }
+    uint32_t get_fusedNormTasks() const
+    {
+        return fusedNormTasks;
+    }
+    uint32_t get_fusedTailRows() const
+    {
+        return fusedTailRows;
+    }
+    uint32_t get_fusedTailHeadTile() const
+    {
+        return fusedTailHeadTile;
+    }
+    uint32_t get_fusedTailHeadBlocks() const
+    {
+        return fusedTailHeadBlocks;
+    }
+    uint32_t get_fusedTotalTasks() const
+    {
+        return fusedTotalTasks;
+    }
+    uint32_t get_nsplitPerBatch() const
+    {
+        return nsplitPerBatch;
     }
     uint64_t get_splitLseTotalSize() const
     {
@@ -216,9 +260,25 @@ struct FAInferStaticTilingData {
     {
         padding2 = value;
     }
-    void set_padding3(uint32_t value)
+    void set_fusedTask(uint32_t value)
     {
-        padding3 = value;
+        fusedTask = value;
+    }
+    void set_fusedShape(uint32_t normQBlocks, uint32_t normHeadTile, uint32_t normHeadBlocks, uint32_t normTasks,
+                        uint32_t tailRows, uint32_t tailHeadTile, uint32_t tailHeadBlocks, uint32_t totalTasks)
+    {
+        fusedNormQBlocks = normQBlocks;
+        fusedNormHeadTile = normHeadTile;
+        fusedNormHeadBlocks = normHeadBlocks;
+        fusedNormTasks = normTasks;
+        fusedTailRows = tailRows;
+        fusedTailHeadTile = tailHeadTile;
+        fusedTailHeadBlocks = tailHeadBlocks;
+        fusedTotalTasks = totalTasks;
+    }
+    void set_nsplitPerBatch(uint32_t value)
+    {
+        nsplitPerBatch = value;
     }
     void set_splitLseTotalSize(uint64_t value)
     {

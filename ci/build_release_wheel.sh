@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026, Minghua Shen.
+
 # Build and validate one release-matrix combination inside its CANN image.
 
 set -euo pipefail
@@ -28,8 +30,8 @@ actual_py_tag="$(python3 -c 'import sys; print(f"cp{sys.version_info.major}{sys.
 
 cann_home="/usr/local/Ascend/cann-$MATRIX_CANN_INSTALL_VERSION"
 [ -d "$cann_home" ] || die "CANN installation not found: $cann_home"
-cann_set_env="$(find -L "$cann_home" -maxdepth 3 -type f -name set_env.sh -print -quit)"
-[ -n "$cann_set_env" ] || die "CANN environment script not found under $cann_home"
+cann_set_env="$cann_home/set_env.sh"
+[ -f "$cann_set_env" ] || die "CANN environment script not found: $cann_set_env"
 export PYTHONPATH="${PYTHONPATH:-}"
 export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
@@ -94,11 +96,13 @@ python3 setup.py bdist_wheel --dist-dir="$dist_dir"
 mapfile -t wheels < <(find "$dist_dir" -maxdepth 1 -type f -name '*.whl' -print)
 [ "${#wheels[@]}" -eq 1 ] || die "expected one wheel in $dist_dir, found ${#wheels[@]}"
 wheel_path="${wheels[0]}"
-python3 ci/validate_wheel.py "$wheel_path"
+public_wheel_name="$(basename "$wheel_path")"
+wheel_path="$(python3 ci/validate_wheel.py --rename "$wheel_path")"
 install_dir="$(mktemp -d)"
 trap 'rm -rf "$install_dir"' EXIT
-python3 -m pip install --no-deps --no-index --target "$install_dir" "$wheel_path"
-PYTHONPATH="$install_dir" python3 -c \
+ln -s "$wheel_path" "$install_dir/$public_wheel_name"
+python3 -m pip install --no-deps --no-index --target "$install_dir/site" "$install_dir/$public_wheel_name"
+PYTHONPATH="$install_dir/site" python3 -c \
   'import importlib.metadata; print(importlib.metadata.version("flash-attn-npu"))'
 wheel_sha256="$(sha256sum "$wheel_path" | awk '{print $1}')"
 log "wheel=$wheel_path"

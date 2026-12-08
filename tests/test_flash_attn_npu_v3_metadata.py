@@ -1470,7 +1470,10 @@ def test_flash_attn_kvcache_metadata_invalid_buffer_rejected(invalid, message):
         (torch.float16, True),
     ],
 )
-def test_flash_attn_varlen_func_metadata_matches(data_type, is_causal, metadata_spy_950):
+@pytest.mark.parametrize("use_explicit_lengths", [False, True])
+def test_flash_attn_varlen_func_metadata_matches(
+    data_type, is_causal, metadata_spy_950, use_explicit_lengths
+):
     batch, q_seqlen, kv_seqlen, heads, kv_heads, head = 2, 32, 64, 4, 2, 128
     total_q = batch * q_seqlen
     total_kv = batch * kv_seqlen
@@ -1481,6 +1484,8 @@ def test_flash_attn_varlen_func_metadata_matches(data_type, is_causal, metadata_
     kv_offsets = [0, kv_seqlen, kv_seqlen * 2]
     cu_seqlens_q = _int32_npu(q_offsets)
     cu_seqlens_k = _int32_npu(kv_offsets)
+    seqused_q = _int32_npu([q_seqlen] * batch) if use_explicit_lengths else None
+    seqused_k = _int32_npu([kv_seqlen] * batch) if use_explicit_lengths else None
     scale = 1.0 / (head**0.5)
 
     output_npu = flash_attn_varlen_func(
@@ -1491,12 +1496,19 @@ def test_flash_attn_varlen_func_metadata_matches(data_type, is_causal, metadata_
         cu_seqlens_k,
         q_seqlen,
         kv_seqlen,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
         softmax_scale=scale,
         causal=is_causal,
         window_size=WINDOW_SIZE,
         num_splits=1,
     )
     assert len(metadata_spy_950) == 1
+    args, _ = metadata_spy_950[0]
+    assert args[6] is seqused_k
+    assert args[7] is seqused_q
+    assert args[8] is (None if use_explicit_lengths else cu_seqlens_k)
+    assert args[-1] is (None if use_explicit_lengths else cu_seqlens_q)
 
     _assert_tnd_matches_ref(
         output_npu,
@@ -1779,3 +1791,197 @@ def test_flash_attn_kvcache_metadata_950_short_kv_swa():
         rtol=0,
         atol=1e-6,
     )
+
+
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 only")
+def test_d512_paged_fixed_split_writes_empty_kv_output(monkeypatch):
+    from flash_attn_npu_3 import flash_attn_npu_interface_950 as api
+
+    q = torch.zeros((2, 1, 512), dtype=torch.float16, device="npu")
+    k = torch.zeros((16, 128, 1, 512), dtype=q.dtype, device=q.device)
+    v = torch.ones_like(k)
+    kwargs = dict(
+        cu_seqlens_q=_int32_npu([0, 1, 2]),
+        max_seqlen_q=1,
+        cache_seqlens=_int32_npu([2048, 0]),
+        page_table=_int32_npu([list(range(16)), [0] * 16]),
+        return_softmax_lse=True,
+    )
+    s1, lse1, *_ = flash_attn_with_kvcache(q, k, v, num_splits=1, **kwargs)
+    # Use the native out argument to detect a skipped write regardless of allocator contents.
+    prefilled = torch.full_like(q, 7)
+
+    def forward_with_prefilled_out(q, k, v, k_new, v_new, qv, out, *args, **kwargs):
+        return api._flash_attn_forward_impl(q, k, v, k_new, v_new, qv, prefilled, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_flash_attn_forward", forward_with_prefilled_out)
+    s4, lse4, *_ = flash_attn_with_kvcache(q, k, v, num_splits=4, **kwargs)
+
+    expected = torch.ones_like(q)
+    expected[1].zero_()
+    for out, lse in ((s1, lse1), (s4, lse4)):
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(lse[..., 1], torch.full_like(lse[..., 1], math.inf))
+    torch.testing.assert_close(lse4[..., 0], lse1[..., 0], rtol=0, atol=2e-6)
+
+
+@pytest.mark.golden_api("flash_attn_with_kvcache")
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 D512 paged FlashDecode")
+def test_d512_paged_auto_flashdecode_varlen():
+    dtype = torch.float16
+    q_offsets, kv_lengths = [0, 1, 3], [2049, 1537]
+    page_size, heads, kv_heads, head_size = 256, 16, 4, 512
+    q = make_random_tensor((q_offsets[-1], heads, head_size), dtype, device="npu")
+    k, v, page_table = _make_paged_cache(2, max(kv_lengths), kv_heads, head_size, page_size, dtype)
+    scale = head_size**-0.5
+    out, lse, *_ = flash_attn_with_kvcache(
+        q,
+        k,
+        v,
+        cu_seqlens_q=_int32_npu(q_offsets),
+        max_seqlen_q=2,
+        cache_seqlens=_int32_npu(kv_lengths),
+        page_table=page_table,
+        num_splits=0,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+    )
+    keys, values = gather_paged_kv_batch(
+        k.cpu(), v.cpu(), page_table.cpu(), max(kv_lengths), page_size
+    )
+    for batch, kv_len in enumerate(kv_lengths):
+        start, end = q_offsets[batch : batch + 2]
+        _assert_tnd_matches_ref(
+            out[start:end],
+            lse[:, start:end],
+            q[start:end],
+            (keys[batch : batch + 1, :kv_len], values[batch : batch + 1, :kv_len]),
+            q_offsets=[0, end - start],
+            batch_size=1,
+            num_heads=heads,
+            head_size=head_size,
+            scale=scale,
+            data_type=dtype,
+            is_causal=False,
+        )
+
+
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 v3 AICPU backward")
+@pytest.mark.parametrize(
+    "q_offsets,k_offsets,max_q,max_k,total_q,total_k,expected",
+    [
+        ([0, 2, 5], [0, 3, 4], 3, 3, 5, 4, 0),
+        ([0, 0, 2], [0, 3, 3], 2, 3, 2, 3, 0),
+        ([0], [0], 2, 2, 0, 0, 1),
+        ([1, 2], [0, 2], 2, 2, 2, 2, 2),
+        ([0, 2, 1], [0, 1, 3], 2, 2, 2, 3, 3),
+        ([0, 2], [0, 4], 2, 3, 2, 4, 4),
+        ([0, 4], [0, 3], 4, 3, 3, 3, 5),
+    ],
+)
+def test_aicpu_bwd_prefix_status(q_offsets, k_offsets, max_q, max_k, total_q, total_k, expected):
+    from flash_attn_npu_3_950 import _fag_aicpu_prefix_status
+
+    with torch.npu.stream(torch.npu.Stream()):
+        q, k = _int32_npu(q_offsets), _int32_npu(k_offsets)
+        assert _fag_aicpu_prefix_status(q, k, max_q, max_k, total_q, total_k) == expected
+
+
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 AICPU backward length validation")
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize(
+    "q_offsets,k_offsets,used_q,used_k,max_q,status_v3,status_v4",
+    [
+        ([0, 3, 8], [0, 4, 8], None, None, 5, 0, 0),
+        ([0, 3, 8], [0, 4, 8], [0, 5], None, 5, 0, 0),
+        ([0, 0, 8], [0, 0, 8], [0, 8], [0, 8], 8, 0, 0),
+        ([0, 3, 7], [0, 4, 8], None, [4, 4], 5, 0, 7),
+        ([0, 3, 8], [0, 4, 7], None, None, 5, 0, 7),
+        ([1, 3, 8], [0, 4, 8], [-1, 4], None, 5, 2, 2),
+        ([0, 5, 4, 8], [0, 3, 6, 8], None, None, 5, 3, 3),
+        ([0, 3, 8], [0, 4, 8], [3, -1], None, 4, 4, 4),
+        ([0, 4, 9], [0, 4, 8], [-1, 5], None, 5, 5, 7),
+        ([0, 3, 8], [0, 4, 8], [-1, 5], None, 5, 8, 8),
+        ([0, 3, 8], [0, 4, 8], [4, 5], [5, 4], 5, 8, 8),
+        ([0, 3, 8], [0, 4, 8], [3, -1], [-1, 4], 5, 9, 9),
+        ([0, 3, 8], [0, 4, 8], None, [4, 5], 5, 9, 9),
+    ],
+)
+def test_aicpu_bwd_length_checks_match_host(
+    version,
+    q_offsets,
+    k_offsets,
+    used_q,
+    used_k,
+    max_q,
+    status_v3,
+    status_v4,
+):
+    from flash_attn_npu_3_950 import _fag_aicpu_prefix_status
+
+    backend = pytest.importorskip(f"flash_attn_npu_{version}_950")
+    expected = status_v3 if version == 3 else status_v4
+    errors = {
+        2: "cu_seqlens must start at zero",
+        3: "cu_seqlens must be nondecreasing",
+        4: "an actual sequence length exceeds max_seqlen",
+        5: "final cu_seqlens values must not exceed packed tensor lengths",
+        7: "final cu_seqlens values must match packed tensor lengths",
+        8: "seqused_q must lie within the allocated sequence length",
+        9: "seqused_k must lie within the allocated sequence length",
+    }
+    with torch.npu.stream(torch.npu.Stream()):
+        q = torch.zeros((8, 4, 64), device="npu", dtype=torch.float16)
+        k = torch.zeros((8, 2, 64), device=q.device, dtype=q.dtype)
+        lse = torch.zeros((4, 8), device=q.device, dtype=torch.float32)
+        cq = _int32_npu(q_offsets)
+        ck = cq if q_offsets == k_offsets else _int32_npu(k_offsets)
+        uq = _int32_npu(used_q) if used_q is not None else None
+        uk = _int32_npu(used_k) if used_k is not None else None
+        assert _fag_aicpu_prefix_status(cq, ck, max_q, 8, 8, 8, uq, uk, version == 4) == expected
+
+        def backward():
+            return backend.bwd(
+                q,
+                q,
+                k,
+                k,
+                q,
+                lse,
+                None,
+                None,
+                None,
+                cq,
+                ck,
+                uq,
+                uk,
+                max_q,
+                8,
+                None,
+                False,
+                -1,
+                -1,
+                0.0,
+                False,
+                0,
+                0,
+            )
+
+        if expected:
+            with pytest.raises(RuntimeError, match=errors[expected]):
+                backward()
+        else:
+            backward()
+    torch.npu.synchronize()
+
+
+@pytest.mark.skipif(not _is_ascend950(), reason="Ascend950 AICPU backward length validation")
+def test_aicpu_bwd_seqused_observes_same_stream_updates():
+    from flash_attn_npu_3_950 import _fag_aicpu_prefix_status
+
+    with torch.npu.stream(torch.npu.Stream()):
+        prefix = _int32_npu([0, 3, 8])
+        used_q = _int32_npu([4, 5])
+        assert _fag_aicpu_prefix_status(prefix, prefix, 5, 5, 8, 8, used_q=used_q) == 8
+        used_q[0].fill_(3)
+        assert _fag_aicpu_prefix_status(prefix, prefix, 5, 5, 8, 8, used_q=used_q) == 0

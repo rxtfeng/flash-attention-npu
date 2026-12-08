@@ -1,13 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #include <algorithm>
 #include <cmath>
@@ -19,13 +10,16 @@
 #include <stdexcept>
 #include <vector>
 #include "tilingdata.h"
+#include "fwd_resource_plan.h"
+#include "fwd_tiling_policy.h"
+#include "fused_task.h"
 
 namespace optiling {
 const uint32_t SIZE_OF_16BIT = 2;
 const uint32_t SIZE_OF_32BIT = 4;
 const uint32_t N_SPLIT_HELPER = 2;
 const uint32_t MAX_KV_STACK_LEN = 512;
-const uint32_t Q_TILE_CEIL = 128;
+const uint32_t Q_TILE_CEIL = fa950_task::MAX_Q_ROWS;
 const uint32_t WORKSPACE_BLOCK_SIZE_DB = Q_TILE_CEIL * MAX_KV_STACK_LEN;
 const uint32_t BASE_KV_SIZE = 128;
 const uint32_t PRELANCH_NUM = 3;
@@ -66,7 +60,7 @@ struct FAInferContext {
     const int64_t* qSeqlenList{nullptr};
     const int64_t* kvSeqlenList{nullptr};
     float scaleValue = 0.0;
-    float softcapValue = 0.0f;
+    float softcapValue = 0.0;
     size_t* workspaces{nullptr};
     MaskType maskType = MaskType::MASK_SPEC;
     DataType dataType = DataType::FP16;
@@ -120,6 +114,7 @@ class FAInferTiling {
   private:
     FAInferContext faInfo_;
     uint32_t blockNum_;
+    uint32_t qBaseTile_ = Q_TILE_CEIL;
 };
 
 FAInferTiling::FAInferTiling(const FAInferContext& faInfo) : faInfo_(faInfo) {}
@@ -128,7 +123,9 @@ uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
 {
     uint32_t qRowNumCeil = Q_TILE_CEIL;
     uint32_t qNBlockTile = (qSeqlen != 0) ? (qRowNumCeil / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
-    if (faInfo_.embeddingSizeV > 128 && qSeqlen != 0) {
+    if ((GetQSBlockTile(faInfo_.maxKvSeqlen) < Q_TILE_CEIL ||
+         (faInfo_.dataType == DataType::FP8 && faInfo_.embeddingSizeV > 128)) &&
+        qSeqlen != 0) {
         constexpr uint32_t MAX_M_FOR_LARGE_D = Q_TILE_CEIL / 2U;
         uint32_t maxQNBlockTile = std::max(MAX_M_FOR_LARGE_D / qSeqlen, 1U);
         qNBlockTile = std::min(qNBlockTile, maxQNBlockTile);
@@ -143,12 +140,11 @@ uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
 
 uint32_t FAInferTiling::GetQSBlockTile(int64_t kvSeqlen)
 {
-    uint32_t qSBlockTile = faInfo_.embeddingSizeV > 128 ? 64 : Q_TILE_CEIL;
-    return qSBlockTile;
+    return qBaseTile_;
 }
 uint32_t FAInferTiling::GetKSBlockTile(int64_t kvSeqlen)
 {
-    uint32_t kSBlockTile = faInfo_.dataType == DataType::FP8 ? 256U : 128U;
+    uint32_t kSBlockTile = faInfo_.dataType == DataType::FP8 ? 256U : fa950_task::KV_TILE;
     return kSBlockTile;
 }
 
@@ -161,6 +157,7 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_embeddingSize(static_cast<uint32_t>(faInfo_.embeddingSize));
     faTilingData.set_embeddingSizeV(static_cast<uint32_t>(faInfo_.embeddingSizeV));
     faTilingData.set_numBlocks(static_cast<uint32_t>(faInfo_.numBlocks));
+
     if (faInfo_.pagedCacheFlag) {
         faTilingData.set_blockSize(static_cast<uint32_t>(faInfo_.blockSize));
     } else {
@@ -169,9 +166,11 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_maxQSeqlen(faInfo_.maxQSeqlen);
     faTilingData.set_maxKvSeqlen(faInfo_.maxKvSeqlen);
     faTilingData.set_maxNumBlocksPerBatch(faInfo_.maxNumBlocksPerBatch);
-    faTilingData.set_maskType(static_cast<uint32_t>(faInfo_.maskType));
     faTilingData.set_scaleValue(faInfo_.scaleValue);
     faTilingData.set_softcapValue(faInfo_.softcapValue);
+
+    faTilingData.set_maskType(static_cast<uint32_t>(faInfo_.maskType));
+
     faTilingData.set_sparseMode(faInfo_.sparseMode);
     faTilingData.set_cacheLayout(0U);
     faTilingData.set_flashDecodeFlag(faInfo_.flashDecodeFlag ? 1U : 0U);
@@ -184,16 +183,14 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
 
     auto qBaseTile_ = GetQSBlockTile(faInfo_.maxKvSeqlen);
     const uint32_t quantMode = faInfo_.dataType == DataType::FP8 ? 1U : 0U;
-    faTilingData.quantMode = quantMode;
     auto kvBaseTile_ = quantMode == 1 ? 256U : BASE_KV_SIZE;
+    faTilingData.quantMode = quantMode;
     auto embeddingSizeAligned16_ = (static_cast<uint32_t>(faInfo_.embeddingSize) + 15U) / 16U * 16U;
     auto embeddingSizeVAligned16_ = (static_cast<uint32_t>(faInfo_.embeddingSizeV) + 15U) / 16U * 16U;
     auto qkL1TileM_ = Q_TILE_CEIL;
     auto qkL1TileKLeft_ = embeddingSizeAligned16_;
-    auto qL1BufNum_ = 1;
-    // K矩阵开启2buf，D按128分割，S2按256分割
-    auto qkL1TileN_ = 256;
-    auto qkL1TileKRight_ = quantMode == 1 ? 128 : 192;
+    const auto qkLayout =
+        fa950_task::MakeQkL1Layout(faInfo_.embeddingSize, faInfo_.embeddingSizeV, kvBaseTile_, quantMode == 1U);
     auto kL1BufNum_ = 2;
     // V矩阵开启db，D按128分割，kvBaseTile_不分割，指令同样提前于核间同步下发
     // 如果kvBaseTile_进一步增大，考虑关闭db，使得kvBaseTile_不分割
@@ -210,17 +207,23 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
     faTilingData.set_qkL1TileM(qkL1TileM_);
-    faTilingData.set_qkL1TileN(qkL1TileN_);
+    faTilingData.set_qkL1TileN(qkLayout.kRows);
     faTilingData.set_qkL1TileKLeft(qkL1TileKLeft_);
-    faTilingData.set_qkL1TileKRight(qkL1TileKRight_);
+    faTilingData.set_qkL1TileKRight(qkLayout.kDepth);
     faTilingData.set_pvL1TileM(pvL1TileM_);
     faTilingData.set_pvL1TileN(pvL1TileN_);
     faTilingData.set_pvL1TileKLeft(pvL1TileKLeft_);
     faTilingData.set_pvL1TileKRight(pvL1TileKRight_);
-    faTilingData.set_qL1BufNum(qL1BufNum_);
+    faTilingData.set_qL1BufNum(qkLayout.qSlots);
     faTilingData.set_kL1BufNum(kL1BufNum_);
     faTilingData.set_vL1BufNum(vL1BufNum_);
     faTilingData.set_pL1BufNum(pL1BufNum_);
+
+    // D512 keeps one Q/K/V L1 slot each and packs K by the full 512 dims;
+    // this must match fa_metadata.aicpu and the device address plan.
+    if (fa950_plan::IsD512(faInfo_.embeddingSize, faInfo_.embeddingSizeV)) {
+        fa950_plan::ApplyD512ResourceFields(faTilingData);
+    }
 }
 
 void FAInferTiling::FillWorkSpaceTilingData(FAInferTilingData& faTilingData)
@@ -562,28 +565,38 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
     uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
+    const uint32_t maxBudget =
+        faInfo_.dataType == DataType::FP8 || fa950_plan::IsD512(faInfo_.embeddingSize, faInfo_.embeddingSizeV)
+            ? 0U
+            : fa950_task::HeadGroupBudget(faInfo_.batch, faInfo_.kvHeads, blockNum_);
+    const uint32_t budget =
+        fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
+    bool hasCrossHeadTasks = false;
+    bool uniformTaskCount = true;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
-        uint32_t kvSeqlen = *(faInfo_.kvSeqlenList + batchIdx);
         if (faInfo_.layout == FwdLayout::TND) {
             uint64_t prevQSeqlenSum = *(faInfo_.qSeqlenList + batchIdx);
             qSeqlen = *(faInfo_.qSeqlenList + batchIdx + 1) - prevQSeqlenSum;
-            if (!faInfo_.pagedCacheFlag) {
-                uint64_t prevKvSeqlenSum = *(faInfo_.kvSeqlenList + batchIdx);
-                kvSeqlen = *(faInfo_.kvSeqlenList + batchIdx + 1) - prevKvSeqlenSum;
-            }
         }
-        uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
-        uint32_t qNBlockNumPerGroup = (groupSize + curQNBlockTile - 1) / curQNBlockTile;
-        uint32_t curQNBlockNum = qNBlockNumPerGroup * faInfo_.kvHeads;
-        uint32_t curQSBlockTile = GetQSBlockTile(kvSeqlen);
-        uint32_t curQSBlockNum = (qSeqlen + curQSBlockTile - 1) / curQSBlockTile;
-        uint32_t curTaskNum = curQNBlockNum * curQSBlockNum;
+        const auto taskShape =
+            fa950_task::MakeShape(qSeqlen, groupSize, faInfo_.kvHeads, faTilingData.qBaseTile, budget);
+        hasCrossHeadTasks |= taskShape.headsPerTailTask > groupSize;
+        // FP8 still uses the classic per-Q-tile grouping in fwd_kernel_quant.cpp.
+        const uint32_t batchTasks =
+            faInfo_.dataType == DataType::FP8
+                ? (qSeqlen + faTilingData.qBaseTile - 1U) / faTilingData.qBaseTile * faInfo_.kvHeads *
+                      ((groupSize + GetQNBlockTile(qSeqlen, groupSize) - 1U) / GetQNBlockTile(qSeqlen, groupSize))
+                : taskShape.totalTasks;
         if (batchIdx == 0) {
-            faTilingData.set_firstBatchTaskNum(curTaskNum);
+            faTilingData.set_firstBatchTaskNum(batchTasks);
+        } else {
+            uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum;
         }
-        totalTaskNum += curTaskNum;
+        totalTaskNum += batchTasks;
     }
+    faTilingData.uniformBatchTaskCount = uniformTaskCount ? faTilingData.firstBatchTaskNum : 0U;
+    faTilingData.headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
     faTilingData.set_totalTaskNum(totalTaskNum);
 }
 BatchParams FAInferTiling::getBatchParams(uint32_t bIdx, uint32_t groupSize)
@@ -607,6 +620,27 @@ BatchParams FAInferTiling::getBatchParams(uint32_t bIdx, uint32_t groupSize)
 
 void FAInferTiling::DoTiling(FAInferTilingData& tilingdata)
 {
+    uint64_t fullQ128Tasks = 0;
+    for (uint32_t b = 0; b < static_cast<uint32_t>(faInfo_.batch); ++b) {
+        const uint32_t qLen =
+            faInfo_.qSeqlenList == nullptr
+                ? faInfo_.maxQSeqlen
+                : (faInfo_.layout == FwdLayout::TND ? faInfo_.qSeqlenList[b + 1] - faInfo_.qSeqlenList[b]
+                                                    : faInfo_.qSeqlenList[b]);
+        const uint32_t kvLen = faInfo_.kvSeqlenList == nullptr
+                                   ? faInfo_.maxKvSeqlen
+                                   : (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag
+                                          ? faInfo_.kvSeqlenList[b + 1] - faInfo_.kvSeqlenList[b]
+                                          : faInfo_.kvSeqlenList[b]);
+        const uint32_t activeQ =
+            fa950_plan::ActiveQueryRows(qLen, kvLen, faInfo_.maskType != MaskType::NO_MASK, faInfo_.windowSizeRight);
+        fullQ128Tasks += uint64_t(activeQ / Q_TILE_CEIL) * faInfo_.numHeads;
+    }
+    qBaseTile_ = faInfo_.dataType == DataType::FP8
+                     ? Q_TILE_CEIL
+                     : fa950_plan::SelectQueryTile(faInfo_.embeddingSize, faInfo_.embeddingSizeV, faInfo_.maxQSeqlen,
+                                                   fullQ128Tasks, blockNum_, faInfo_.maskType == MaskType::MASK_BAND,
+                                                   faInfo_.windowSizeLeft, faInfo_.windowSizeRight);
     FillBasicTilingData(tilingdata);
     if (!faInfo_.isTilingSink) {
         FillSplitCoreTilingData(tilingdata);

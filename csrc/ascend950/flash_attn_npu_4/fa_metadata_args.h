@@ -1,4 +1,5 @@
-/** Copyright (c) 2026 Huawei Technologies Co., Ltd. */
+// Copyright (c) 2026, Minghua Shen.
+
 #ifndef CSRC_ASCEND950_FLASH_ATTN_NPU_4_FA_METADATA_ARGS_H
 #define CSRC_ASCEND950_FLASH_ATTN_NPU_4_FA_METADATA_ARGS_H
 
@@ -13,11 +14,7 @@ static_assert(std::is_trivially_copyable<FAInferRuntimeData>::value, "runtime ti
 static_assert(std::is_standard_layout<FAInferRuntimeData>::value, "runtime tiling must have a stable layout");
 static_assert(sizeof(FAInferRuntimeData) == 48, "runtime tiling ABI changed");
 namespace fa_metadata {
-constexpr uint32_t MASK_DIM = 2048;
-constexpr uint64_t MASK_BYTES = uint64_t(MASK_DIM) * MASK_DIM;
-// Scheduler metadata is tiling-only. The fixed triangular mask is generated
-// once on each visible NPU by MakeDeviceTriuMask instead of being serialized
-// into every metadata tensor by AICPU.
+// Scheduler metadata contains only tiling. Forward visibility uses Q/K positions.
 inline uint64_t TilingOffset(bool /*has_mask*/)
 {
     return 0;
@@ -59,6 +56,9 @@ struct FAMetadataArgs {
     uint32_t hasSequsedQ;
     uint32_t quantMode;
     int64_t windowSizeLeft, windowSizeRight;
+    // Auto-scheduled FP16/BF16 forward also writes its private runtime data.
+    uint64_t runtimeAddr;
+    FAInferRuntimeData runtime;
 };
 
 // CPU-computed launch payload. AICPU writes only this small, private runtime

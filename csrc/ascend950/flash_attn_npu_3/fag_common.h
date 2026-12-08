@@ -1,163 +1,21 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- *
- * Host/device tiling ABI for the Ascend950 FlashAttention v3 backward path.
- *
- * Keep this structure POD-only.  It is copied byte-for-byte from a CPU tensor
- * to device global memory and will be consumed by the future arch35 FAG
- * kernel.
- */
+// Copyright (c) 2026, Minghua Shen.
+
+// Host/device tiling ABI for the Ascend950 FlashAttention v3 backward path.
+// Keep this structure POD-only.  It is copied byte-for-byte from a CPU tensor
+// to device global memory and will be consumed by the future arch35 FAG
+// kernel.
 
 #ifndef FLASH_ATTN_NPU_ARCH35_V3_FAG_COMMON_H
 #define FLASH_ATTN_NPU_ARCH35_V3_FAG_COMMON_H
 
-#include "../../fag_tensor_strides.h"
-#include <cstdint>
-#include <type_traits>
+#include "fag_tiling_abi.h"
 
 #include "catlass/catlass.hpp"
+// kernel_operator.h is for the ASC frontend only; host TUs get the GM_ADDR /
+// __aicore__ vocabulary from this extension's host_compat.hpp instead.
+#if defined(__CCE__)
 #include "kernel_operator.h"
-
-namespace FAGTiling950 {
-
-constexpr uint64_t GM_ALIGNMENT = 512;
-constexpr uint64_t MULTI_CORE_SYNC_BYTES = 64 * 1024;
-constexpr uint32_t SOFTMAX_REDUCE_FLOATS = 8;
-constexpr uint32_t DEFAULT_CONTINUOUS_BLOCK_NUM = 2;
-// TND BN2S2 round prefix table capacity (max batches + 1), matching opst
-// TND_SWIZZLE_PREFIX_NUM.
-constexpr uint32_t TND_SWIZZLE_PREFIX_NUM = 129;
-
-// VecDTM chunk size: the device epilogue (fag_epilogue_deterministic_add.hpp)
-// rebuilds one chunk of a round's task list in a fixed-size on-stack table of
-// this many entries, tracked by a 64-bit consumed bitmap — do NOT raise
-// above 64 without widening both.  Rounds larger than this are legal and are
-// processed in multiple chunks.
-constexpr uint32_t MAX_DTM_CHUNK_TASKS = 64;
-
-enum class Layout : uint32_t {
-    BSND = 0,
-    TND = 1,
-    BNSD = 2,
-};
-
-enum class MaskType : uint32_t {
-    NO_MASK = 0,
-    CAUSAL = 1,
-    BAND = 2,
-};
-
-// Deterministic accumulation strategy:
-//   LEGACY  = per-round det slots + streaming VecDTM reduction (det-cmp-v2)
-//   BN2S2   = opst arch35 column-private schedule: the schedule fixes which
-//             core accumulates each (b, n2, s2) dk/dv column and pins the
-//             cross-core dq rounds with a mode-0 fix barrier, so no det slot
-//             and no per-round reducer is needed.  Stage 1 accumulates
-//             dq/dk/dv atomically into the full fp32 workspaces; the opst
-//             per-core private region + early bf16 cast is a follow-up.
-enum class DetSchedule : uint32_t {
-    LEGACY = 0,
-    BN2S2 = 1,
-};
-
-struct FAGInfo {
-    Layout layout = Layout::BSND;
-    MaskType maskType = MaskType::NO_MASK;
-    uint32_t deterministic = 0;
-    uint32_t dqPostAbsorb = 0;
-    uint32_t detSchedule = 0;
-
-    uint64_t batch = 0;
-    uint64_t qSeqlen = 0;
-    uint64_t kvSeqlen = 0;
-    uint64_t totalQ = 0;
-    uint64_t totalKv = 0;
-    uint64_t qHeadNum = 0;
-    uint64_t kvHeadNum = 0;
-    uint64_t qkHeadDim = 0;
-    uint64_t vHeadDim = 0;
-    int64_t window_size_left;
-    int64_t window_size_right;
-
-    uint32_t aicNum = 0;
-    uint32_t aivNum = 0;
-    uint32_t dqVecNum = 0;
-    uint32_t dkVecNum = 0;
-    uint32_t dvVecNum = 0;
-    uint32_t continuousBlockNum = DEFAULT_CONTINUOUS_BLOCK_NUM;
-    uint64_t ubSize = 0;
-    float scaleValue = 1.0f;
-    float softcapValue = 0.0f;
-
-    // TND only: host pointers to per-batch actual sequence lengths.
-    const int64_t* actualSeqQ = nullptr;
-    const int64_t* actualSeqKv = nullptr;
-};
-
-struct FAGTilingData {
-    FagInputStrides inputStrides{};
-    uint32_t layout = 0;
-    uint32_t maskType = 0;
-    uint32_t deterministic = 0;
-    uint32_t dqPostAbsorb = 0;
-    uint32_t detSchedule = 0;
-    uint32_t dqVecNum = 0, dkVecNum = 0, dvVecNum = 0;
-    uint32_t aicNum = 0;
-    uint32_t aivNum = 0;
-    uint32_t usedCoreNum = 0;
-    uint32_t continuousBlockNum = DEFAULT_CONTINUOUS_BLOCK_NUM;
-    uint32_t detCastChunkRows = 0;
-
-    uint64_t ubSize = 0;
-    uint64_t batch = 0;
-    uint64_t qSeqlen = 0;
-    uint64_t kvSeqlen = 0;
-    uint64_t totalQ = 0;
-    uint64_t totalKv = 0;
-    uint64_t qHeadNum = 0;
-    uint64_t kvHeadNum = 0;
-    uint64_t groupSize = 0;
-    uint64_t qkHeadDim = 0;
-    uint64_t vHeadDim = 0;
-    int64_t s1Token;
-    int64_t s2Token;
-
-    float scaleValue = 1.0f;
-    float softcapValue = 0.0f;
-
-    uint32_t qTile = 0;
-    uint32_t kvTile = 0;
-
-    // BN2S2 deterministic schedule (detSchedule == BN2S2).
-    uint32_t detKind = 0;         // fag_det::Kind
-    uint32_t detColumnRounds = 0; // rounds per owned column
-    uint32_t detBufNum = 1;       // private dk/dv buffers per core (2 for causal fold)
-    uint32_t detPrivDkv = 0;      // 1: per-core private dk/dv + early AIV cast (g == 1)
-    uint64_t detMaxRound = 0;     // total schedule rounds
-    uint64_t dkPrivOffset = 0;    // per-core dk fp32 accumulation region
-    uint64_t dvPrivOffset = 0;    // per-core dv fp32 accumulation region
-    // TND BN2S2: exclusive end round of each batch (prefix[B] = detMaxRound).
-    int64_t tndPrefix[TND_SWIZZLE_PREFIX_NUM] = {0};
-    // TND causal (KIND_TND_CAUSAL): diagonal-band prefix tables p1/p2.
-    int64_t tndCausalP1[TND_SWIZZLE_PREFIX_NUM] = {0};
-    int64_t tndCausalP2[TND_SWIZZLE_PREFIX_NUM] = {0};
-
-    uint64_t dqOffset = 0;
-    uint64_t dkOffset = 0;
-    uint64_t dvOffset = 0;
-    uint64_t deltaOffset = 0;
-    uint64_t dqDetOffset = 0;
-    uint64_t dkDetOffset = 0;
-    uint64_t dvDetOffset = 0;
-    uint64_t workspaceSize = 0;
-};
-
-static_assert(std::is_standard_layout_v<FAGTilingData>, "FAGTilingData must have a stable host/device layout");
-static_assert(std::is_trivially_copyable_v<FAGTilingData>, "FAGTilingData must be byte-copyable to device");
-
-int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling);
-
-} // namespace FAGTiling950
+#endif
 
 struct FAGBlockInfo {
     uint64_t blockId = 0;
@@ -192,6 +50,13 @@ struct FAGBlockInfo {
     bool loadKv = true;
     bool flushDkv = true;
     bool initDkv = true;
+    // shortQ: first S2 tile may overwrite zeroed dq workspace (no atomic).
+    bool atomicDq = true;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool atomicSharedKv = true;
+    uint8_t waitStage = 0;
+    uint8_t queryCacheSlot = 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 
     // BN2S2 only: fold accumulator index of this task and, for every fold
     // buffer of the current column, the real (batch, n2, s2) column that the
@@ -237,5 +102,47 @@ struct FAGKernelParams {
           dv(dv_), workspace(workspace_), tiling(tiling_)
     {}
 };
+
+// Causal column owner. A square causal column of index i costs about
+// (s2Blocks - i) query tiles, and the linear (b, n2, s2) round-robin puts
+// every head's heaviest column on the same cores. Pair column i with its
+// complement so the pair costs a constant, and stripe pairs across cores.
+// Each column still has one owner, so L0C dk/dv residency is unchanged.
+namespace FAGTiling950 {
+CATLASS_DEVICE
+inline uint32_t CausalColumnOwner(uint32_t coreNum, uint32_t kvHeadNum, uint32_t batchIdx, uint32_t n2Idx,
+                                  uint32_t s2BlockIdx, uint32_t s2BlockNum, uint32_t pairStride)
+{
+    if (coreNum == 0) {
+        return 0;
+    }
+    const uint32_t pairsPerHead = (s2BlockNum + 1) / 2;
+    if (pairsPerHead == 0) {
+        return 0;
+    }
+    // Complement stays inside this batch. The stripe stride is the widest
+    // batch's pair count, so equal-length batches keep a dense head*pairs+pair
+    // map and a shorter varlen batch does not reuse another head's slots.
+    const uint32_t stride = pairStride == 0 ? pairsPerHead : pairStride;
+    const uint32_t pair = (s2BlockIdx < pairsPerHead) ? s2BlockIdx : (s2BlockNum - 1 - s2BlockIdx);
+    const uint32_t head = batchIdx * kvHeadNum + n2Idx;
+    return (head * stride + pair) % coreNum;
+}
+
+// Pairing collapses two columns onto one core. Skip it when that would idle
+// cores: short sequences (fewer than 8 KV tiles) and shapes whose pair count
+// cannot fill the AIC grid stay on the linear kvGroupId map.
+// For square TND tiles, smaller columns can also be paired when they fill the grid.
+CATLASS_DEVICE
+inline bool UseCausalColumnPair(uint32_t coreNum, uint32_t batchNum, uint32_t kvHeadNum, uint32_t s2BlockNum,
+                                bool allowSmallPairs = false)
+{
+    if (coreNum == 0 || s2BlockNum < (allowSmallPairs ? 2U : 8U)) {
+        return false;
+    }
+    const uint32_t pairsPerHead = (s2BlockNum + 1) / 2;
+    return batchNum * kvHeadNum * pairsPerHead >= coreNum;
+}
+} // namespace FAGTiling950
 
 #endif

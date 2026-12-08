@@ -1,6 +1,10 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
+import atexit
+import os
+import threading
+from collections import OrderedDict
 from typing import Optional, Tuple, Union
 
 import torch
@@ -40,14 +44,23 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
+def _backward_head_dims(qk_dim, v_dim):
+    """Round asymmetric backward inputs up to an implemented head-dim bucket."""
+    if not 0 < v_dim < qk_dim <= 512:
+        return qk_dim, v_dim
+    qk_bucket = ((qk_dim + 63) // 64) * 64
+    v_bucket = 128 if qk_bucket == 192 and v_dim <= 128 else qk_bucket
+    return qk_bucket, v_bucket
+
+
 def _maybe_contiguous(x):
     """Make tensors fully contiguous for kernels that use linear GM offsets."""
     return x.contiguous() if x is not None and not x.is_contiguous() else x
 
 
 def _transposed_bnsd_view(t):
-    """``t.transpose(1, 2)`` if ``t`` is a contiguous BNSD tensor seen as BSND, else ``None``."""
-    if t is None or t.dim() != 4 or t.is_contiguous():
+    """``t.transpose(1, 2)`` if ``t`` is packed BNSD storage seen as a BSND view, else ``None``."""
+    if t is None or t.dim() != 4:
         return None
     _, n1, _, n3 = t.shape
     if t.stride(3) == 1 and t.stride(1) == n3 and t.stride(2) == n1 * n3:
@@ -182,7 +195,7 @@ def _flash_attn_forward_impl(
     sm_margin: int,
     return_softmax_lse: bool,
     layout: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     q, k, v = _prepare_forward_qkv(
@@ -202,7 +215,7 @@ def _flash_attn_forward_impl(
     rotary_cos, rotary_sin = (_maybe_contiguous(x) for x in (rotary_cos, rotary_sin))
     seqlens_rotary = _maybe_contiguous(seqlens_rotary)
 
-    out_t, softmax_lse, out_accum, softmax_lse_accum = flash_attn_npu_3_950.fwd(
+    out_t, softmax_lse = flash_attn_npu_3_950.fwd(
         q,
         k,
         v,
@@ -241,12 +254,7 @@ def _flash_attn_forward_impl(
         layout,
     )
 
-    if out_accum is None:
-        out_accum = torch.tensor([], device=out_t.device)
-    if softmax_lse_accum is None:
-        softmax_lse_accum = torch.tensor([], device=out_t.device)
-
-    return out_t, softmax_lse, out_accum, softmax_lse_accum
+    return out_t, softmax_lse
 
 
 _flash_attn_forward = _torch_custom_op_wrapper(
@@ -254,10 +262,8 @@ _flash_attn_forward = _torch_custom_op_wrapper(
 )(_flash_attn_forward_impl)
 
 
-def _can_use_eager_forward(tensors):
-    # The inference API has no backward. Ordinary eager tensors can enter the
-    # same validated implementation directly; tracing/transforms still see the
-    # registered custom op and its fake implementation.
+def _can_use_eager_impl(tensors, *, require_no_grad=True):
+    # Tracing, transforms and tensor overrides use the registered operators.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or torch.jit.is_scripting():
         return False
     in_dispatch_mode = getattr(_python_dispatch, "is_in_torch_dispatch_mode", None)
@@ -272,7 +278,10 @@ def _can_use_eager_forward(tensors):
         or torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.Functionalize)
     ):
         return False
-    return all(t is None or (type(t) is torch.Tensor and not t.requires_grad) for t in tensors)
+    return all(
+        t is None or (type(t) is torch.Tensor and (not require_no_grad or not t.requires_grad))
+        for t in tensors
+    )
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950_C::_flash_attn_forward")
@@ -343,9 +352,7 @@ def _flash_attn_forward_fake(
             else torch.empty((0,), dtype=torch.float32, device=q.device)
         )
 
-    out_accum = torch.tensor([], device=q.device)
-    softmax_lse_accum = torch.tensor([], device=q.device)
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 @_torch_custom_op_wrapper(
@@ -385,6 +392,31 @@ def _flash_attn_backward(
 
     dout, q, k, v, out = [x.contiguous() if x.stride(-1) != 1 else x for x in (dout, q, k, v, out)]
     softmax_lse = softmax_lse.contiguous()
+    qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
+    qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
+    if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
+        raise ValueError("flash_attn_npu_v3 950 MLA backward with deterministic=True requires TND")
+    pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
+    dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
+    if pad_heads:
+        if softmax_scale is None:
+            softmax_scale = qk_head_dim ** (-0.5)
+        # Padding changes physical strides; keep the caller's logical BSND/TND axes.
+        q, k = q.contiguous(), k.contiguous()
+        layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
+        q, k = [
+            torch.nn.functional.pad(x, (0, qk_bucket - qk_head_dim))
+            if qk_bucket != qk_head_dim
+            else x
+            for x in (q, k)
+        ]
+        v, out, dout = [
+            torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
+            for x in (v, out, dout)
+        ]
+        dq_kernel = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+        dk_kernel = torch.zeros(k.shape, dtype=k.dtype, device=k.device)
+        dv_kernel = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
     _, _, _, softmax_d = flash_attn_npu_3_950.bwd(
         dout,
         q,
@@ -392,9 +424,9 @@ def _flash_attn_backward(
         v,
         out,
         softmax_lse,
-        dq,
-        dk,
-        dv,
+        dq_kernel,
+        dk_kernel,
+        dv_kernel,
         cu_seqlens_q,
         cu_seqlens_k,
         seqused_q,
@@ -410,7 +442,191 @@ def _flash_attn_backward(
         sm_margin,
         layout,
     )
+    if pad_heads:
+        if dq is not None:
+            dq.copy_(dq_kernel[..., :qk_head_dim])
+        if dk is not None:
+            dk.copy_(dk_kernel[..., :qk_head_dim])
+        if dv is not None:
+            dv.copy_(dv_kernel[..., :v_head_dim])
+
     return softmax_d
+
+
+_AICPU_REUSE_TYPE = getattr(flash_attn_npu_3_950, "_FagAicpuReuse", None)
+_OPTIONAL_SOFTMAX_D = getattr(flash_attn_npu_3_950, "_fag_optional_softmax_d", False)
+_NATIVE_TND_ALLOCATING = getattr(flash_attn_npu_3_950, "_bwd_allocating_tnd", None)
+_AICPU_REUSE = OrderedDict()
+_AICPU_REUSE_ENABLED = _AICPU_REUSE_TYPE is not None and os.environ.get("FAG_AICPU_BWD_TILING") in (
+    "1",
+    "required",
+)
+atexit.register(_AICPU_REUSE.clear)
+
+
+def _aicpu_reuse():
+    key = threading.get_ident()
+    buffer = _AICPU_REUSE.get(key)
+    if buffer is None:
+        if len(_AICPU_REUSE) == 32:
+            _AICPU_REUSE.popitem(last=False)
+        buffer = _AICPU_REUSE_TYPE()
+        _AICPU_REUSE[key] = buffer
+    else:
+        _AICPU_REUSE.move_to_end(key)
+    return buffer
+
+
+def _flash_attn_backward_allocating(
+    dout,
+    q,
+    k,
+    v,
+    out,
+    softmax_lse,
+    cu_q,
+    cu_k,
+    seqused_q,
+    seqused_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    softmax_scale,
+    causal,
+    window_left,
+    window_right,
+    softcap,
+    deterministic,
+    sm_margin,
+):
+    tensors = (dout, q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k)
+    can_allocate_tnd = (
+        cu_q is not None
+        and cu_k is not None
+        and _can_use_eager_impl(tensors, require_no_grad=torch.is_grad_enabled())
+    )
+    if can_allocate_tnd and _NATIVE_TND_ALLOCATING is not None:
+        grads = _NATIVE_TND_ALLOCATING(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            cu_q,
+            cu_k,
+            seqused_q,
+            seqused_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_left,
+            window_right,
+            softcap,
+            deterministic,
+            sm_margin,
+            _aicpu_reuse() if _AICPU_REUSE_ENABLED else None,
+        )
+        if grads is not None:
+            return grads
+    elif (
+        can_allocate_tnd
+        and q.device.type == "npu"
+        and q.ndim == 3
+        and q.shape[-1] == v.shape[-1]
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and dout.stride(-1) == 1
+        and out.stride(-1) == 1
+        and softmax_lse.is_contiguous()
+    ):
+        # The native binding owns these fresh outputs, so no Python-side
+        # allocations or mutable custom-op dispatch are needed.
+        buffers = (_aicpu_reuse(),) if _AICPU_REUSE_ENABLED else ()
+        if _OPTIONAL_SOFTMAX_D:
+            dq, dk, dv = flash_attn_npu_3_950.bwd(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                None,
+                None,
+                None,
+                cu_q,
+                cu_k,
+                seqused_q,
+                seqused_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                window_left,
+                window_right,
+                softcap,
+                deterministic,
+                sm_margin,
+                _LAYOUT_TND,
+                buffers[0] if buffers else None,
+                False,
+            )
+            return dq, dk, dv
+        dq, dk, dv, _ = flash_attn_npu_3_950.bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            None,
+            None,
+            None,
+            cu_q,
+            cu_k,
+            seqused_q,
+            seqused_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_left,
+            window_right,
+            softcap,
+            deterministic,
+            sm_margin,
+            _LAYOUT_TND,
+            *buffers,
+        )
+        return dq, dk, dv
+
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _flash_attn_backward(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_q,
+        cu_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        causal,
+        window_left,
+        window_right,
+        softcap,
+        deterministic,
+        sm_margin,
+    )
+    return dq, dk, dv
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950_C::_flash_attn_backward")
@@ -482,7 +698,7 @@ def _get_scheduler_metadata_op(
     num_heads_kv: int,
     headdim: int,
     headdim_v: int,
-    cache_seqlens: torch.Tensor,
+    cache_seqlens: Optional[torch.Tensor],
     seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
     page_size: Optional[int],
@@ -493,6 +709,7 @@ def _get_scheduler_metadata_op(
     window_left: int,
     window_right: int,
     quant_mode: int = 0,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return flash_attn_npu_3_950.get_scheduler_metadata(
         batch_size,
@@ -512,6 +729,7 @@ def _get_scheduler_metadata_op(
         window_left,
         window_right,
         quant_mode,
+        cu_seqlens_q,
     )
 
 
@@ -523,7 +741,7 @@ def _get_scheduler_metadata_fake(
     num_heads_kv: int,
     headdim: int,
     headdim_v: int,
-    cache_seqlens: torch.Tensor,
+    cache_seqlens: Optional[torch.Tensor],
     seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
     page_size: Optional[int],
@@ -534,14 +752,18 @@ def _get_scheduler_metadata_fake(
     window_left: int,
     window_right: int,
     quant_mode: int = 0,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     ctx = torch.library.get_ctx()
     metadata_size = ctx.new_dynamic_size()
+    kv_lengths = cache_seqlens if cache_seqlens is not None else cu_seqlens_k
+    if kv_lengths is None:
+        raise ValueError("cache_seqlens or cu_seqlens_k is required")
 
     return torch.empty(
         (metadata_size,),
         dtype=torch.uint8,
-        device=cache_seqlens.device,
+        device=kv_lengths.device,
     )
 
 
@@ -583,9 +805,7 @@ def get_scheduler_metadata(
     layout, causal / window flags or per-batch sequence lengths change.
     """
     cache_seqlens = _maybe_contiguous(cache_seqlens)
-    seqlens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1] if cu_seqlens_q is not None else None
-    if seqlens_q is not None:
-        seqlens_q = _maybe_contiguous(seqlens_q)
+    cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
     if headdim_v is None:
         headdim_v = headdim
     if qkv_dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
@@ -607,7 +827,7 @@ def get_scheduler_metadata(
         headdim,
         headdim_v,
         cache_seqlens,
-        seqlens_q,
+        None,  # q lengths come from cu_seqlens_q
         None,  # kv lengths come from cache_seqlens
         page_size,
         causal,
@@ -617,6 +837,7 @@ def get_scheduler_metadata(
         window_size[0],
         window_size[1],
         quant_mode,
+        cu_seqlens_q,
     )
     return scheduler_metadata
 
@@ -641,17 +862,14 @@ def _training_forward(
     k_descale=None,
     v_descale=None,
 ):
-    if seqused_k is None:
-        if cu_seqlens_q is None:
-            kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
-            seqused_k = torch.full(
-                (q.shape[0],),
-                kv_seqlen,
-                dtype=torch.int32,
-                device=k.device,
-            )
-        else:
-            seqused_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+    if seqused_k is None and cu_seqlens_q is None:
+        kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
+        seqused_k = torch.full(
+            (q.shape[0],),
+            kv_seqlen,
+            dtype=torch.int32,
+            device=k.device,
+        )
 
     return _flash_attn_forward(
         q,
@@ -757,7 +975,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 num_splits=num_splits,
             )
 
-        out, softmax_lse, _, _ = _training_forward(
+        out, softmax_lse = _training_forward(
             q,
             k,
             v,
@@ -863,21 +1081,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
 
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
+        cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
+        cu_seqlens_k = _maybe_contiguous(cu_seqlens_k)
         _validate_varlen_query(q, cu_seqlens_q)
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
         if scheduler_metadata is None:
-            meta_seqused_k = (
-                seqused_k
-                if seqused_k is not None
-                else _maybe_contiguous(cu_seqlens_k[1:] - cu_seqlens_k[:-1])
-            )
-            meta_seqlens_q = (
-                seqused_q
-                if seqused_q is not None
-                else _maybe_contiguous(cu_seqlens_q[1:] - cu_seqlens_q[:-1])
-            )
-            # Internal scheduler takes the used lengths; the public helper takes cu_seqlens_q.
             scheduler_metadata = _get_scheduler_metadata_op(
                 cu_seqlens_q.numel() - 1,
                 max_seqlen_q,
@@ -885,9 +1094,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 k.shape[1],
                 q.shape[2],
                 v.shape[2],
-                meta_seqused_k,
-                meta_seqlens_q,
-                None,  # cu_seqlens_k
+                seqused_k,
+                seqused_q,
+                cu_seqlens_k if seqused_k is None else None,
                 None,  # page_size
                 causal,
                 softcap > 0.0,
@@ -896,9 +1105,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 window_size[0],
                 window_size[1],
                 quant_mode,
+                cu_seqlens_q if seqused_q is None else None,
             )
 
-        out, softmax_lse, _, _ = _training_forward(
+        out, softmax_lse = _training_forward(
             q,
             k,
             v,
@@ -937,8 +1147,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if ctx.quant_mode == 1:
             raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
         q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k = ctx.saved_tensors
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        _flash_attn_backward(
+        dq, dk, dv = _flash_attn_backward_allocating(
             dout,
             q,
             k,
@@ -951,9 +1160,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             seqused_k,
             ctx.max_seqlen_q,
             ctx.max_seqlen_k,
-            dq,
-            dk,
-            dv,
             ctx.softmax_scale,
             ctx.causal,
             ctx.window_size[0],
@@ -1283,7 +1489,7 @@ def flash_attn_with_kvcache(
     if (
         scheduler_metadata is not None
         and q.dtype in (torch.float16, torch.bfloat16)
-        and _can_use_eager_forward(
+        and _can_use_eager_impl(
             (
                 q,
                 k_cache,
@@ -1308,7 +1514,7 @@ def flash_attn_with_kvcache(
         )
     ):
         forward = _flash_attn_forward_impl
-    out, softmax_lse, *rest = forward(
+    out, softmax_lse = forward(
         q,
         k_cache,
         v_cache,
@@ -1346,7 +1552,7 @@ def flash_attn_with_kvcache(
         return_softmax_lse=return_softmax_lse,
         layout=layout,
     )
-    return (out, softmax_lse, *rest) if return_softmax_lse else out
+    return (out, softmax_lse) if return_softmax_lse else out
 
 
 @_torch_custom_op_wrapper(

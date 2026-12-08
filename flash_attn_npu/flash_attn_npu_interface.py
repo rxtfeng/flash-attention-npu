@@ -1,10 +1,10 @@
 # Copyright (c) 2023, Tri Dao.
-# Modified by Minghua Shen, 2026
+# Modified by Minghua Shen, 2026.
 
 from typing import Optional, Tuple, Union
 
+from torch.utils import _python_dispatch
 import torch
-from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 # isort: off
 # We need to import the kernels after importing torch
@@ -70,11 +70,14 @@ def _validate_varlen_query(q, cu_seqlens_q):
 
 
 _HEADDIM_BWD_ALIGN = 64
+_HEADDIM_BWD_ALIGN_LARGE = 16
 
 
 def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
     """
-    Pad headdim to a multiple of 64 for the bwd kernel.
+    Pad headdim for the bwd kernel: a multiple of 64 up to 256 (which matches the
+    kernel buckets exactly), and a multiple of 16 above 256 (16 elements is the
+    hardware granularity; wider D is segmented along K/N inside the kernel).
     """
     if dout.size(-1) != head_size_og:
         raise ValueError(
@@ -87,9 +90,10 @@ def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
             "(unequal headdim is not supported)"
         )
     ctx_headdim = qkv_out_headdims[0]
-    if ctx_headdim <= 0 or ctx_headdim > 256:
-        raise ValueError(f"headdim must be in (0, 256], got {ctx_headdim} ")
-    target = round_multiple(ctx_headdim, _HEADDIM_BWD_ALIGN)
+    if ctx_headdim <= 0 or ctx_headdim > 512:
+        raise ValueError(f"headdim must be in (0, 512], got {ctx_headdim} ")
+    align = _HEADDIM_BWD_ALIGN if ctx_headdim <= 256 else _HEADDIM_BWD_ALIGN_LARGE
+    target = round_multiple(ctx_headdim, align)
 
     def _pad(t):
         cur = t.size(-1)
@@ -484,6 +488,7 @@ def _flash_attn_varlen_backward(
     deterministic: bool,
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
+    return_softmax_d: bool = True,
 ) -> torch.Tensor:
     # dq, dk, dv are allocated by us so they should already be contiguous
     # The backward kernels use packed dO strides, including across heads/tokens.
@@ -491,12 +496,7 @@ def _flash_attn_varlen_backward(
     if not dout.is_contiguous():
         dout = dout.contiguous()
     q, k, v, out = [maybe_contiguous(x) for x in (q, k, v, out)]
-    (
-        dq,
-        dk,
-        dv,
-        softmax_d,
-    ) = flash_attn_npu.varlen_bwd(
+    gradients = flash_attn_npu.varlen_bwd(
         dout,
         q,
         k,
@@ -521,10 +521,9 @@ def _flash_attn_varlen_backward(
         deterministic,
         None,
         rng_state,
+        return_softmax_d=return_softmax_d,
     )
-    # if dk.isnan().any() or dk.isnan().any() or dv.isnan().any() or softmax_d.isnan().any():
-    #     breakpoint()
-    return softmax_d
+    return gradients[3] if return_softmax_d else q.new_empty((0,), dtype=torch.float32)
 
 
 @_torch_register_fake_wrapper("flash_attn_npu::_flash_attn_varlen_backward")
@@ -552,29 +551,10 @@ def _flash_attn_varlen_backward_fake(
     deterministic: bool,
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
+    return_softmax_d: bool = True,
 ) -> torch.Tensor:
-    # The backward kernels use packed dO strides, including across heads/tokens.
-    # A last-dimension-contiguous transposed view still needs materialization.
-    if not dout.is_contiguous():
-        dout = dout.contiguous()
-    q, k, v, out = [maybe_contiguous(x) for x in (q, k, v, out)]
-    batch_size = cu_seqlens_q.numel() - 1
-    total_q, num_heads, _ = q.shape
-
-    if dq is None:
-        dq = torch.empty_like(q)
-    if dk is None:
-        dk = torch.empty_like(k)
-    if dv is None:
-        dv = torch.empty_like(v)
-    if torch.cuda.is_available() and torch.version.hip:
-        softmax_d = torch.empty((num_heads, total_q), device=q.device, dtype=torch.float32)
-    else:
-        softmax_d = torch.empty(
-            (num_heads, total_q + 128 * batch_size), device=q.device, dtype=torch.float32
-        )
-
-    return softmax_d
+    shape = (cu_seqlens_q.numel() - 1, q.shape[1], max_seqlen_q) if return_softmax_d else (0,)
+    return q.new_empty(shape, dtype=torch.float32)
 
 
 _wrapped_flash_attn_varlen_backward = _flash_attn_varlen_backward
@@ -747,6 +727,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             ctx.alibi_slopes,
             ctx.deterministic,
             rng_state=rng_state,
+            return_softmax_d=False,
         )
         dqkv = dqkv[..., :head_size_og]  # We could have padded the head dimension
         return dqkv, None, None, None, None, None, None, None, None, None, None, None
@@ -929,6 +910,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             ctx.alibi_slopes,
             ctx.deterministic,
             rng_state=rng_state,
+            return_softmax_d=False,
         )
         dq = dq[..., :head_size_og]  # We could have padded the head dimension
         dkv = dkv[..., :head_size_og]
@@ -1024,6 +1006,39 @@ class FlashAttnFunc(torch.autograd.Function):
         dk = dk[..., :head_size_og]
         dv = dv[..., :head_size_og]
         return dq, dk, dv, None, None, None, None, None, None, None, None, None
+
+
+def _eager_packed_backward_fallback(
+    dout, q, k, v, out, lse, cu_q, cu_k, max_q, max_k, scale, causal, dropout_p=0.0, rng_state=None
+):
+    # Reenter the registered operator when autograd or a dispatch mode needs to observe backward.
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _wrapped_flash_attn_varlen_backward(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        dq,
+        dk,
+        dv,
+        cu_q,
+        cu_k,
+        max_q,
+        max_k,
+        dropout_p,
+        scale,
+        causal,
+        -1,
+        -1,
+        0.0,
+        None,
+        True,
+        rng_state,
+        return_softmax_d=False,
+    )
+    return dq, dk, dv
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -1124,6 +1139,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.alibi_slopes,
             ctx.deterministic,
             rng_state=rng_state,
+            return_softmax_d=False,
         )
         dq = dq[..., :head_size_og]  # We could have padded the head dimension
         dk = dk[..., :head_size_og]
@@ -1603,7 +1619,7 @@ def flash_attn_varlen_func(
     #     forward = _wrapped_flash_attn_varlen_forward
     #     tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes, block_table)
     #     if (not torch.compiler.is_compiling() and not torch.jit.is_tracing()
-    #             and not is_in_torch_dispatch_mode()
+    #             and not _python_dispatch.is_in_torch_dispatch_mode()
     #             and all(x is None or type(x) is torch.Tensor for x in tensors)
     #             and not torch.overrides.has_torch_function(tensors)):
     #         forward = _flash_attn_varlen_forward_impl
@@ -1614,6 +1630,53 @@ def flash_attn_varlen_func(
     #         softcap=softcap, alibi_slopes=alibi_slopes, block_table=block_table,
     #     )
     #     return (out, lse, mask) if return_attn_probs else out
+
+    tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k)
+    if (
+        deterministic
+        and window_size == (-1, -1)
+        and softcap == 0.0
+        and alibi_slopes is None
+        and block_table is None
+        and not return_attn_probs
+        and torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.jit.is_tracing()
+        and not torch._C._are_functorch_transforms_active()
+        and not _python_dispatch.is_in_torch_dispatch_mode()
+        and all(type(x) is torch.Tensor for x in tensors)
+        and not torch.overrides.has_torch_function(tensors)
+        and (q.requires_grad or k.requires_grad or v.requires_grad)
+        and q.dim() == k.dim() == v.dim() == 3
+        and k.shape == v.shape
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[-1] in (64, 128, 192, 256)
+        and min(q.shape[1], k.shape[1]) > 0
+        and q.shape[1] % k.shape[1] == 0
+        and all(x.is_contiguous() for x in (q, k, v))
+    ):
+        _validate_varlen_query(q, cu_seqlens_q)
+        if cu_seqlens_q.ndim != 1 or cu_seqlens_k.ndim != 1:
+            raise RuntimeError("cu_seqlens_q and cu_seqlens_k must be one-dimensional")
+        if cu_seqlens_q.dtype != torch.int32 or cu_seqlens_k.dtype != torch.int32:
+            raise RuntimeError("cu_seqlens_q and cu_seqlens_k must have dtype int32")
+        if cu_seqlens_q.numel() != cu_seqlens_k.numel():
+            raise RuntimeError("cu_seqlens_q and cu_seqlens_k must describe the same batch size")
+        if not (cu_seqlens_q.is_contiguous() and cu_seqlens_k.is_contiguous()):
+            raise RuntimeError("cu_seqlens_q and cu_seqlens_k must be contiguous")
+        scale = q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
+        return flash_attn_npu._eager_packed_attention(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            scale,
+            causal,
+            dropout_p,
+        )
 
     return FlashAttnVarlenFunc.apply(
         q,
@@ -1819,13 +1882,13 @@ def flash_attn_with_kvcache(
 
 # Real metadata contract:
 #   all mask types:
-#       shape = (2416,)
+#       shape = (2448,)
 #   dtype  = torch.uint8
 #   device = NPU
 #   stride = (1,)
 # Schema matches the V2 910 pybind signature in flash_api.cpp
 # (not the V3/V4 parameter lists).
-_SCHEDULER_METADATA_TILING_BYTES = 2416
+_SCHEDULER_METADATA_TILING_BYTES = 2448
 
 
 @torch.library.custom_op(

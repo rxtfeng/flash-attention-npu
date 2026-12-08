@@ -1,19 +1,15 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- *
- *
- *   ✅ FP16 / BF16
- *   ✅ Causal mask
- *   ✅ SWA / window_size (host normalize + MASK_SWA dispatch; kernel Phase 2/3)
- *   ✅ Paged KV (page_table)
- *   ✅ MQA / GQA
- *   ✅ Varlen Q (cu_seqlens_q + max_seqlen_q)
- *   ✅ return_softmax_lse
- *   ✅ num_splits (FlashDecode for paged KV + TND)
- *   ✅ scheduler_metadata for non-FD execution
- *   ❌ pack_gqa, leftpad_k
- */
+// Copyright (c) 2026, Minghua Shen.
+
+// ✅ FP16 / BF16
+// ✅ Causal mask
+// ✅ SWA / window_size (host normalize + MASK_SWA dispatch; kernel Phase 2/3)
+// ✅ Paged KV (page_table)
+// ✅ MQA / GQA
+// ✅ Varlen Q (cu_seqlens_q + max_seqlen_q)
+// ✅ return_softmax_lse
+// ✅ num_splits (FlashDecode for paged KV + TND)
+// ✅ scheduler_metadata for non-FD execution
+// ❌ pack_gqa, leftpad_k
 
 #include <algorithm>
 #include <cmath>
@@ -140,13 +136,14 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype int32");
         TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, paged table is not supported");
     }
-    TORCH_CHECK(seqused_k_.has_value(), "950 backend (v3) requires seqused_k (per-batch KV seqlen) — the "
-                                        "Python wrapper passes cache_seqlens through this argument");
-    seqlens_k = seqused_k_.value();
-    CHECK_CONTIGUOUS(seqlens_k);
-    TORCH_CHECK(seqlens_k.device().type() == at::kPrivateUse1, "seqused_k must be on NPU");
-    TORCH_CHECK(seqlens_k.dtype() == torch::kInt32, "seqused_k must have dtype int32");
-    TORCH_CHECK(seqlens_k.dim() == 1, "seqused_k must be rank 1");
+    TORCH_CHECK(seqused_k_.has_value() || is_varlen_kv, "950 backend (v3) requires seqused_k or cu_seqlens_k");
+    if (seqused_k_.has_value()) {
+        seqlens_k = *seqused_k_;
+        CHECK_CONTIGUOUS(seqlens_k);
+        TORCH_CHECK(seqlens_k.device().type() == at::kPrivateUse1, "seqused_k must be on NPU");
+        TORCH_CHECK(seqlens_k.dtype() == torch::kInt32, "seqused_k must have dtype int32");
+        TORCH_CHECK(seqlens_k.dim() == 1, "seqused_k must be rank 1");
+    }
     TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
     // seqused_q caps the *used* Q lengths; the packed region layout stays on cu.
     if (seqused_q_.has_value()) {
@@ -231,14 +228,22 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     const int head_size_v = static_cast<int>(v.size(-1));
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    TORCH_CHECK(layout_enum != FwdLayout::TND || paged_KV || k.size(0) == v.size(0),
+                "key and value must have the same TND token count");
     const bool empty_query = is_varlen_q && q.size(0) == 0 && seqlen_q == 0;
     TORCH_CHECK((seqlen_q > 0 || empty_query) && num_heads > 0,
                 "query sequence length and head count must be positive unless TND total_q=max_seqlen_q=0");
     TORCH_CHECK(!is_varlen_q || q.size(0) > 0 || empty_query, "total_q must be positive when max_seqlen_q is positive");
-    TORCH_CHECK(seqlens_k.numel() == batch_size, "seqused_k must contain one KV length per batch");
+    TORCH_CHECK(!seqlens_k.defined() || seqlens_k.numel() == batch_size,
+                "seqused_k must contain one KV length per batch");
     TORCH_CHECK(k.size(-1) == head_size_q, "query and key must have the same head dimension");
-    TORCH_CHECK(head_size_q >= 1 && head_size_q <= 256, "FlashAttention supports q/k head dimensions in [1, 256]");
-    TORCH_CHECK(head_size_v >= 1 && head_size_v <= 256, "FlashAttention supports value head dimensions in [1, 256]");
+    // D512 opens only the exact Dq=Dk=Dv=512 profile; 257..511 and asymmetric
+    // combinations remain rejected by the [1, 256] check.
+    const bool d512_heads = (head_size_q == 512 && head_size_v == 512);
+    TORCH_CHECK((head_size_q >= 1 && head_size_q <= 256) || d512_heads,
+                "FlashAttention supports q/k head dimensions in [1, 256] plus the exact D512 profile (Dq=Dk=Dv=512)");
+    TORCH_CHECK((head_size_v >= 1 && head_size_v <= 256) || d512_heads,
+                "FlashAttention supports value head dimensions in [1, 256] plus the exact D512 profile (Dq=Dk=Dv=512)");
     TORCH_CHECK(
         !(page_block_size != 128 && page_block_size != 256 && page_block_size != 512 && page_block_size != 1024),
         "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024");
@@ -311,9 +316,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     if (empty_query) {
         auto lse = at::empty(return_softmax_lse ? std::vector<int64_t>{num_heads, 0} : std::vector<int64_t>{0},
                              q.options().dtype(at::kFloat));
-        auto empty_accum = at::empty({0}, q.options().dtype(at::kFloat));
-        auto empty_lse_accum = at::empty({0}, q.options().dtype(at::kFloat));
-        return {out, lse, empty_accum, empty_lse_accum};
+        return {out, lse};
     }
 
     // ============================================================
@@ -367,7 +370,9 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
 
         metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (hasMask && quantMode == 0) {
+        // D512 masks are positional: neither metadata nor the host path needs
+        // the cached 2048x2048 triu matrix. Legacy dimensions keep it.
+        if (hasMask && quantMode == 0 && !d512_heads) {
             mask_npu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
         }
@@ -381,7 +386,14 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             seqused_q_cpu = seqused_q_->to(at::Device(at::kCPU)).to(at::kInt).contiguous();
             TORCH_CHECK(seqused_q_cpu.numel() == batch_size, "seqused_q must contain one Q length per batch");
         }
-        at::Tensor seqlens_k_cpu = seqlens_k.to(at::Device(at::kCPU));
+        at::Tensor seqlens_k_cpu;
+        if (seqlens_k.defined()) {
+            seqlens_k_cpu = seqlens_k.to(at::kCPU);
+        } else {
+            // The host tiler consumes lengths. The metadata path passes prefixes straight to the kernel.
+            const auto cu_k_cpu = cu_seqlens_k.to(at::kCPU);
+            seqlens_k_cpu = cu_k_cpu.slice(0, 1) - cu_k_cpu.slice(0, 0, batch_size);
+        }
 
         // 6b. SWA / causal host normalize
         int32_t max_kv_seqlen = 0;
@@ -459,7 +471,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         tiling_dev = tiling_cpu.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_dev.data_ptr());
 
-        if ((is_causal || is_local) && quantMode == 0) {
+        if ((is_causal || is_local) && quantMode == 0 && !d512_heads) {
             mask_npu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
         }
@@ -473,9 +485,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         softmaxlse = at::empty({num_heads, sizes[0]}, at::device(at::kPrivateUse1).dtype(at::kFloat));
     } else if (return_softmax_lse) {
         softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    }
-    if (return_softmax_lse) {
-        softmaxlse.fill_(std::numeric_limits<float>::infinity());
     }
     at::Tensor workspace;
     if (flashDecodeEnabled) {
@@ -535,7 +544,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
-    const float scale_value = is_softcap ? softmax_scale / softcap : softmax_scale;
+    const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;
     const FwdLaunchArgs fwdArgs{
         is_bf16,
         fmt,
@@ -581,7 +590,5 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // fail graph capture with a device error.
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
 
-    at::Tensor empty_accum = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    at::Tensor empty_softmax_lse_accum = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    return {out, softmaxlse, empty_accum, empty_softmax_lse_accum};
+    return {out, softmaxlse};
 }

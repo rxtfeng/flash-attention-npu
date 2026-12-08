@@ -1,7 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #pragma once
 
@@ -19,6 +16,7 @@
 #include <vector>
 
 #include "mha_fwd_kvcache.cpp"
+#include "mla_decode_gemv.hpp"
 
 // 7-param FAInfer (no IS_FD template arg — main moved flash-decode to tiling).
 #define FWD_LAUNCH(DTYPE, PAGED, MASK_TYPE, LAYOUT_TYPE, SOFTCAP)                                                      \
@@ -26,7 +24,7 @@
                        SOFTCAP><<<launchBlockDim, nullptr, aclStream>>>(                                               \
         fftsAddr, qDevice, kDevice, vDevice, maskDevice, blockTableDevice, oDevice, softmaxLseDevice, qSeqDevice,      \
         kvSeqDevice, workspaceDevice, tilingDevice, runtimeDevice, a.blockTableStride, sequsedQDevice,                 \
-        sequsedKVDevice, kvSeqlenAllocated, sinkDevice)
+        sequsedKVDevice, kvSeqlenAllocated, sinkDevice, qvDevice)
 
 #define FWD_BOOL_SWITCH(COND, CONST_NAME, ...)                                                                         \
     do {                                                                                                               \
@@ -82,7 +80,15 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* sequsedQDevice = a.sequsedQDevice;
     uint8_t* sequsedKVDevice = a.sequsedKVDevice;
     uint8_t* sinkDevice = a.sinkDevice;
+    uint8_t* qvDevice = a.qvDevice;
     (void)flashDecodeFlag;
+
+    if (a.mlaDecodeGemv) {
+        SplitFuse::MlaDecodeGemv<DType, LAYOUT><<<launchBlockDim, nullptr, aclStream>>>(
+            fftsAddr, qDevice, kDevice, vDevice, oDevice, softmaxLseDevice, qSeqDevice, kvSeqDevice, sequsedKVDevice,
+            workspaceDevice, tilingDevice, runtimeDevice, qvDevice, kvSeqlenAllocated);
+        return;
+    }
 
     FWD_BOOL_SWITCH(paged_KV, IsPaged, {
         FWD_MASK_SWITCH(is_local, is_causal, MaskType, {
@@ -94,3 +100,39 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
 #undef FWD_MASK_SWITCH
 #undef FWD_BOOL_SWITCH
 #undef FWD_LAUNCH
+
+// Each autogen TU ends with the explicit instantiation definition of its own
+// (dtype, layout) pair. Declaring every pair extern here keeps
+// launch_fwd_dispatch() below from instantiating all six of them in every TU
+// that includes this header, which would undo the per-TU split.
+extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
+extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
+extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
+extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
+extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
+extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
+
+// Dtype-agnostic host entry (declared in fwd_dispatch.hpp): is_bf16 x layout
+// selection happens here, device-side, so host TUs never name the ASC dtype
+// types. gnu::used forces emission (no device TU calls it directly).
+[[gnu::used]] inline void launch_fwd_dispatch(uint32_t layout, const FwdLaunchArgs& a)
+{
+    using Layout = KernelCommon::FaiKenel::inputLayout;
+    if (a.is_bf16) {
+        if (layout == static_cast<uint32_t>(Layout::BSND)) {
+            launch_fwd_dtype<bfloat16_t, Layout::BSND>(a);
+        } else if (layout == static_cast<uint32_t>(Layout::TND)) {
+            launch_fwd_dtype<bfloat16_t, Layout::TND>(a);
+        } else {
+            launch_fwd_dtype<bfloat16_t, Layout::BNSD>(a);
+        }
+    } else {
+        if (layout == static_cast<uint32_t>(Layout::BSND)) {
+            launch_fwd_dtype<half, Layout::BSND>(a);
+        } else if (layout == static_cast<uint32_t>(Layout::TND)) {
+            launch_fwd_dtype<half, Layout::TND>(a);
+        } else {
+            launch_fwd_dtype<half, Layout::BNSD>(a);
+        }
+    }
+}

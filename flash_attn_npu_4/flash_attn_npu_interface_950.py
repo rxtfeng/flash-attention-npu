@@ -42,6 +42,15 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
+def _backward_head_dims(qk_dim, v_dim):
+    """Round asymmetric backward inputs up to an implemented head-dim bucket."""
+    if not 0 < v_dim < qk_dim <= 512:
+        return qk_dim, v_dim
+    qk_bucket = ((qk_dim + 63) // 64) * 64
+    v_bucket = 128 if qk_bucket == 192 and v_dim <= 128 else qk_bucket
+    return qk_bucket, v_bucket
+
+
 def _maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -58,8 +67,8 @@ def _window_to_npu(window_size: Optional[int]) -> int:
 
 
 def _transposed_bnsd_view(t):
-    """``t.transpose(1, 2)`` if ``t`` is a contiguous BNSD tensor seen as BSND, else ``None``."""
-    if t is None or t.dim() != 4 or t.is_contiguous():
+    """``t.transpose(1, 2)`` if ``t`` is packed BNSD storage seen as a BSND view, else ``None``."""
+    if t is None or t.dim() != 4:
         return None
     _, n1, _, n3 = t.shape
     if t.stride(3) == 1 and t.stride(1) == n3 and t.stride(2) == n1 * n3:
@@ -77,7 +86,7 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k):
     """
     if k is not None and v is not None and v.dim() != k.dim():
         raise RuntimeError(
-            "flash_attn_npu_4_950: key and value must have the same rank for layout detection"
+            "flash_attn_npu_3_950: key and value must have the same rank for layout detection"
         )
 
     if q.dim() != 4 or k.dim() != 4 or page_table is not None or cu_seqlens_k is not None:
@@ -108,6 +117,50 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k):
 _SCHEDULER_METADATA_TILING_BYTES = 5216
 
 
+def _paged_kv_inner_layout(x):
+    """Return the packed inner layout of a logical [page, token, head, dim] cache."""
+    if x is None or x.dim() != 4:
+        return None
+    page_size, num_heads, head_dim = x.shape[1:]
+    if x.stride(1) == num_heads * head_dim and x.stride(2) == head_dim and x.stride(3) == 1:
+        return "BBND"
+    if x.stride(1) == head_dim and x.stride(2) == page_size * head_dim and x.stride(3) == 1:
+        return "BNBD"
+    return None
+
+
+def _prepare_forward_qkv(q, k, v, page_table, *, append_kv):
+    """Apply the same forward stride policy as FA4 and FIA.
+
+    Dense operands use fixed packed kernel strides and are materialized. Paged
+    K/V remain zero-copy when both caches have the same packed BBND or BNBD
+    inner layout; dimension 0 may still be strided. Other paged views fall
+    back to packed BBND storage. FP8 caches always use packed BBND storage.
+
+    Append-KV is the exception: replacing a cache with a temporary contiguous
+    copy would lose the API's in-place cache update, so an unsupported cache
+    view is rejected instead of copied.
+    """
+    q = q.contiguous()
+    # The FP8 kernel still uses packed page addressing.
+    if page_table is None or q.dtype == torch.float8_e4m3fn:
+        if append_kv and (not k.is_contiguous() or not v.is_contiguous()):
+            raise RuntimeError(
+                "FA3 append-KV requires contiguous dense K/V caches because the caches are updated in place"
+            )
+        return q, k.contiguous(), v.contiguous()
+
+    key_layout = _paged_kv_inner_layout(k)
+    value_layout = _paged_kv_inner_layout(v)
+    if key_layout is not None and key_layout == value_layout:
+        return q, k, v
+    if append_kv:
+        raise RuntimeError(
+            "FA3 append-KV requires paged K/V caches with the same packed BBND or BNBD inner layout"
+        )
+    return q, k.contiguous(), v.contiguous()
+
+
 @_torch_custom_op_wrapper(
     "flash_attn_npu_4_950::_get_scheduler_metadata",
     mutates_args=(),
@@ -121,7 +174,7 @@ def _get_scheduler_metadata_op(
     num_heads_kv: int,
     headdim: int,
     headdim_v: int,
-    cache_seqlens: torch.Tensor,
+    cache_seqlens: Optional[torch.Tensor],
     cu_seqlens_q: Optional[torch.Tensor],
     causal: bool,
     window_size_left: int,
@@ -131,6 +184,7 @@ def _get_scheduler_metadata_op(
     sm_margin: int,
     seqused_q: Optional[torch.Tensor] = None,
     quant_mode: int = 0,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Keep the raw pybind call behind a torch.library op.  Calling a pybind
     # function directly from a torch.compile graph is treated as an opaque
@@ -153,6 +207,7 @@ def _get_scheduler_metadata_op(
         sm_margin,
         seqused_q,
         quant_mode,
+        cu_seqlens_k=cu_seqlens_k,
     )
 
 
@@ -165,7 +220,7 @@ def _get_scheduler_metadata_fake(
     num_heads_kv: int,
     headdim: int,
     headdim_v: int,
-    cache_seqlens: torch.Tensor,
+    cache_seqlens: Optional[torch.Tensor],
     cu_seqlens_q: Optional[torch.Tensor],
     causal: bool,
     window_size_left: int,
@@ -175,14 +230,18 @@ def _get_scheduler_metadata_fake(
     sm_margin: int,
     seqused_q: Optional[torch.Tensor] = None,
     quant_mode: int = 0,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # The metadata is an opaque byte buffer during tracing.  Ascend950 FA4
     # serializes one fixed-size FAInferStaticTilingData object, so returning
     # a static shape lets Dynamo keep the custom op in the graph.
+    kv_lengths = cache_seqlens if cache_seqlens is not None else cu_seqlens_k
+    if kv_lengths is None:
+        raise ValueError("cache_seqlens or cu_seqlens_k is required")
     return torch.empty(
         (_SCHEDULER_METADATA_TILING_BYTES,),
         dtype=torch.uint8,
-        device=cache_seqlens.device,
+        device=kv_lengths.device,
     )
 
 
@@ -227,16 +286,14 @@ def get_scheduler_metadata(
         raise ValueError("Ascend 950 FA4 does not accept _arch")
     if cu_seqlens_q is not None:
         cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
-    if cu_seqlens_k is not None:
-        cu_seqlens_k = _maybe_contiguous(cu_seqlens_k)
     if seqused_q is not None:
         seqused_q = _maybe_contiguous(seqused_q)
-    if seqused_k is None:
-        if cu_seqlens_k is None:
-            raise ValueError("seqused_k or cu_seqlens_k is required")
-        seqused_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
-    seqused_k = _maybe_contiguous(seqused_k)
-    batch_size = seqused_k.numel()
+    if seqused_k is not None:
+        batch_size = seqused_k.numel()
+    elif cu_seqlens_k is not None:
+        batch_size = cu_seqlens_k.numel() - 1
+    else:
+        raise ValueError("seqused_k or cu_seqlens_k is required")
     if cu_seqlens_q is not None and cu_seqlens_q.numel() != batch_size + 1:
         raise ValueError("cu_seqlens_q batch size does not match seqused_k")
     if seqused_q is not None and seqused_q.numel() != batch_size:
@@ -267,6 +324,7 @@ def get_scheduler_metadata(
         0,
         seqused_q,
         int(qkv_dtype == torch.float8_e4m3fn),
+        cu_seqlens_k=cu_seqlens_k,
     )
 
 
@@ -302,9 +360,11 @@ def _flash_attn_forward(
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    q, k = (_maybe_contiguous(x) for x in (q, k))
-    v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
+    build_scheduler_metadata: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if qv is not None:
+        raise NotImplementedError("Ascend950 FA4 forward does not support qv")
+    q, k, v = _prepare_forward_qkv(q, k, v, page_table, append_kv=False)
     cu_seqlens_q, cu_seqlens_k = (_maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k))
     seqused_q, seqused_k = (_maybe_contiguous(x) for x in (seqused_q, seqused_k))
     page_table = _maybe_contiguous(page_table)
@@ -312,7 +372,7 @@ def _flash_attn_forward(
         _full_contiguous(x) for x in (q_descale, k_descale, v_descale)
     )
 
-    out_t, softmax_lse, out_accum, softmax_lse_accum = flash_attn_npu_4_950.fwd(
+    out_t, softmax_lse = flash_attn_npu_4_950.fwd(
         q,
         k,
         v,
@@ -341,14 +401,10 @@ def _flash_attn_forward(
         q_descale,
         k_descale,
         v_descale,
+        build_scheduler_metadata=build_scheduler_metadata,
     )
 
-    if out_accum is None:
-        out_accum = torch.tensor([], device=out_t.device)
-    if softmax_lse_accum is None:
-        softmax_lse_accum = torch.tensor([], device=out_t.device)
-
-    return out_t, softmax_lse, out_accum, softmax_lse_accum
+    return out_t, softmax_lse
 
 
 @_torch_custom_op_wrapper(
@@ -504,6 +560,8 @@ def _flash_attn_backward(
     assert gather_kv_indices is None, "flash_attn_npu_v4 950 bwd does not support gather_kv_indices"
     assert learnable_sink is None, "flash_attn_npu_v4 950 bwd does not support learnable_sink"
 
+    # Keep logical BSND/TND shapes, including views backed by BNSD storage.
+    # Layout detection and strided input addressing are handled by the backend.
     if dq is None:
         dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if dk is None:
@@ -513,12 +571,38 @@ def _flash_attn_backward(
 
     seqused_q_c = _full_contiguous(seqused_q) if seqused_q is not None else None
     seqused_k_c = _full_contiguous(seqused_k) if seqused_k is not None else None
+
+    qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
+    qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
+    if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
+        raise ValueError("flash_attn_npu_v4 950 MLA backward with deterministic=True requires TND")
+    pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
+    if pad_heads:
+        if softmax_scale is None:
+            softmax_scale = qk_head_dim ** (-0.5)
+        q_kernel, k_kernel = [
+            torch.nn.functional.pad(x, (0, qk_bucket - qk_head_dim))
+            if qk_bucket != qk_head_dim
+            else x
+            for x in (q, k)
+        ]
+        v_kernel, out_kernel, dout_kernel = [
+            torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
+            for x in (v, out, dout)
+        ]
+        dq_kernel = torch.empty(q_kernel.shape, dtype=q.dtype, device=q.device)
+        dk_kernel = torch.empty(k_kernel.shape, dtype=k.dtype, device=k.device)
+        dv_kernel = torch.empty(v_kernel.shape, dtype=v.dtype, device=v.device)
+    else:
+        q_kernel, k_kernel, v_kernel, out_kernel, dout_kernel = q, k, v, out, dout
+        dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
+
     _flash_attn_backward_op(
-        dout,
-        q,
-        k,
-        v,
-        out,
+        dout_kernel,
+        q_kernel,
+        k_kernel,
+        v_kernel,
+        out_kernel,
         lse,
         cu_seqlens_q,
         cu_seqlens_k,
@@ -526,9 +610,9 @@ def _flash_attn_backward(
         seqused_k_c,
         max_seqlen_q,
         max_seqlen_k,
-        dq,
-        dk,
-        dv,
+        dq_kernel,
+        dk_kernel,
+        dv_kernel,
         softmax_scale,
         causal,
         _window_to_npu(window_size_left),
@@ -536,6 +620,11 @@ def _flash_attn_backward(
         softcap,
         deterministic,
     )
+    if pad_heads:
+        dq.copy_(dq_kernel[..., :qk_head_dim])
+        dk.copy_(dk_kernel[..., :qk_head_dim])
+        dv.copy_(dv_kernel[..., :v_head_dim])
+
     return dq, dk, dv
 
 
@@ -567,8 +656,9 @@ class FlashAttnFunc(torch.autograd.Function):
         block_sparse_tensors=None,
         block_sparse_tensors_bwd=None,
         return_lse=False,
-        scheduler_metadata=None,
-        disable_scheduler_metadata=False,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
     ):
         assert k.stride(-1) == 1, "k must have contiguous last dimension"
         assert v.stride(-1) == 1, "v must have contiguous last dimension"
@@ -576,11 +666,12 @@ class FlashAttnFunc(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
-        # get_scheduler_metadata only takes numbers and reads them as BSND, so the sizes
-        # below come from the pre-detection shapes; BNSD only re-views the same storage.
-        batch_size, seqlen_q, nheads, headdim = q.shape
-        seqlen_k, nheads_kv = k.shape[1], k.shape[2]
-        headdim_v = v.shape[-1]
+        # The fixed-length interface leaves scheduler metadata unset so the C++
+        # host tiler selects the schedule. Building metadata on every forward
+        # (as the Ascend910 dense path does) costs an extra AI CPU launch, so
+        # metadata stays opt-in through the varlen interface.
+        batch_size = q.shape[0]
+        seqlen_k = k.shape[1]
 
         layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
 
@@ -591,27 +682,7 @@ class FlashAttnFunc(torch.autograd.Function):
             device=q.device,
         )
 
-        # Precompute the scheduler metadata, including FlashDecode schedules
-        # when eligible, on the AICPU so the forward launch needs no
-        # device->host->device round trip.
-        if scheduler_metadata is None and not disable_scheduler_metadata:
-            scheduler_metadata = get_scheduler_metadata(
-                max_seqlen_q=seqlen_q,
-                max_seqlen_k=seqlen_k,
-                nheads=nheads,
-                nheads_kv=nheads_kv,
-                headdim=headdim,
-                num_splits=num_splits,
-                headdim_v=headdim_v,
-                pack_gqa=pack_gqa,
-                causal=causal,
-                window_size_left=window_size[0],
-                window_size_right=window_size[1],
-                seqused_k=seqused_k,
-                qkv_dtype=q.dtype,
-            )
-
-        out, softmax_lse, out_accum, softmax_lse_accum = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -635,8 +706,11 @@ class FlashAttnFunc(torch.autograd.Function):
             num_splits,
             pack_gqa,
             True,
-            scheduler_metadata,
+            None,  # scheduler_metadata: host tiling instead of a metadata launch
             layout,
+            q_descale,
+            k_descale,
+            v_descale,
         )
 
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -664,9 +738,6 @@ class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse = ctx.saved_tensors
-        dlse = args[0] if ctx.return_lse and len(args) > 0 else None
-        if dlse is not None and torch.is_tensor(dlse) and float(dlse.detach().abs().sum()) == 0.0:
-            dlse = None
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None
@@ -699,7 +770,6 @@ class FlashAttnFunc(torch.autograd.Function):
             aux_tensors=ctx.aux_tensors,
             aux_scalars=ctx.aux_scalars,
             block_sparse_tensors=ctx.block_sparse_tensors,
-            dlse=dlse,
             qv=ctx.qv,
             page_table=None,
             gather_kv_indices=ctx.gather_kv_indices,
@@ -727,8 +797,9 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # block_sparse_tensors
             None,  # block_sparse_tensors_bwd
             None,  # return_lse
-            None,  # scheduler_metadata
-            None,  # disable_scheduler_metadata
+            None,  # q_descale
+            None,  # k_descale
+            None,  # v_descale
         )
 
 
@@ -766,6 +837,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse=False,
         scheduler_metadata=None,
         disable_scheduler_metadata=False,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
     ):
         assert k.stride(-1) == 1, "k must have contiguous last dimension"
         assert v.stride(-1) == 1, "v must have contiguous last dimension"
@@ -775,22 +849,17 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
-        if seqused_k is None and cu_seqlens_k is not None:
-            seqused_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
-        if seqused_q is None and cu_seqlens_q is not None:
-            seqused_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-
         if seqused_k is not None and isinstance(seqused_k, int):
-            seqused_k = torch.full((q.shape[0],), seqused_k, dtype=torch.int32, device=k.device)
+            batch_size = cu_seqlens_q.numel() - 1 if cu_seqlens_q is not None else q.shape[0]
+            seqused_k = torch.full((batch_size,), seqused_k, dtype=torch.int32, device=k.device)
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
 
-        # Precompute the scheduler metadata, including FlashDecode schedules
-        # when eligible, on the AICPU so the forward launch needs no
-        # device->host->device round trip.
-        kv_seqlens = seqused_k
-        if kv_seqlens is None and cu_seqlens_k is not None:
-            kv_seqlens = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+        build_scheduler_metadata = (
+            scheduler_metadata is None
+            and not disable_scheduler_metadata
+            and (seqused_k is not None or cu_seqlens_k is not None)
+        )
         # The forward launch normalizes the SWA window against max_seqlen_k. A
         # declared bound can be looser than the actual lengths (paged KV: the
         # page capacity), so when the caller does not pin it, use the actual
@@ -798,36 +867,13 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         # a finite window that covers the real lengths but not the capacity
         # fails to collapse and produces the wrong mask.
         fwd_max_seqlen_k = max_seqlen_k
-        if scheduler_metadata is None and not disable_scheduler_metadata and kv_seqlens is not None:
-            kv_seqlens = _maybe_contiguous(kv_seqlens)
-            if max_seqlen_q is None:
-                metadata_max_seqlen_q = q.shape[0] if q.dim() == 3 else q.shape[1]
-            else:
-                metadata_max_seqlen_q = max_seqlen_q
-            if max_seqlen_k is None:
-                metadata_max_seqlen_k = int(kv_seqlens.max().item())
-                fwd_max_seqlen_k = metadata_max_seqlen_k
-            else:
-                metadata_max_seqlen_k = max_seqlen_k
-            scheduler_metadata = get_scheduler_metadata(
-                max_seqlen_q=metadata_max_seqlen_q,
-                max_seqlen_k=metadata_max_seqlen_k,
-                nheads=q.shape[1] if q.dim() == 3 else q.shape[2],
-                nheads_kv=k.shape[1] if k.dim() == 3 else k.shape[2],
-                headdim=q.shape[-1],
-                num_splits=num_splits,
-                headdim_v=v.shape[-1],
-                pack_gqa=pack_gqa,
-                causal=causal,
-                window_size_left=window_size[0],
-                window_size_right=window_size[1],
-                seqused_k=kv_seqlens,
-                seqused_q=seqused_q,
-                cu_seqlens_q=cu_seqlens_q,
-                qkv_dtype=q.dtype,
-            )
+        if build_scheduler_metadata and max_seqlen_k is None:
+            kv_seqlens = seqused_k
+            if kv_seqlens is None:
+                kv_seqlens = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+            fwd_max_seqlen_k = int(kv_seqlens.max().item())
 
-        out, softmax_lse, out_accum, softmax_lse_accum = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -853,6 +899,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             True,
             scheduler_metadata,
             layout,
+            q_descale,
+            k_descale,
+            v_descale,
+            build_scheduler_metadata,
         )
 
         ctx.save_for_backward(
@@ -886,18 +936,13 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         ctx.aux_tensors = aux_tensors
         ctx.aux_scalars = aux_scalars
 
-        if return_lse:
-            return out, softmax_lse, out_accum, softmax_lse_accum
-        return out
+        return (out, softmax_lse) if return_lse else out
 
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k = (
             ctx.saved_tensors
         )
-        dlse = args[0] if ctx.return_lse and len(args) > 0 else None
-        if dlse is not None and torch.is_tensor(dlse) and float(dlse.detach().abs().sum()) == 0.0:
-            dlse = None
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None
@@ -930,7 +975,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             aux_tensors=ctx.aux_tensors,
             aux_scalars=ctx.aux_scalars,
             block_sparse_tensors=ctx.block_sparse_tensors,
-            dlse=dlse,
             qv=ctx.qv,
             page_table=ctx.page_table,
             gather_kv_indices=ctx.gather_kv_indices,
@@ -970,6 +1014,54 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
 
 
+class TensorwiseScales(NamedTuple):
+    """Native AscendC FP32 descales of shape (batch, KV heads) for E4M3FN Q/K/V.
+
+    A missing member means scale 1. Forward inference only, head_dim=128; rejects
+    Flex score/mask callbacks, sparse metadata or auxiliary inputs.
+    """
+
+    q: Optional[torch.Tensor] = None
+    k: Optional[torch.Tensor] = None
+    v: Optional[torch.Tensor] = None
+
+
+class BlockScales(NamedTuple):
+    """MXFP8 E8M0 group32 scales in Ascend BSND/TND packing.
+
+    q/k: E4M3FN Q/K, scaled in 32-channel blocks.
+    v: E4M3FN V, scaled in 32-key blocks; required on Ascend 950.
+    All scales use uint8 or float8_e8m0fnu; CUDA interleave_sf is unsupported.
+    Forward inference only, head_dim=128; output BF16, optional LSE FP32.
+    See catlass_dsl/README.md for scale shapes and encoding.
+    """
+
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor | None = None
+
+
+def _require_tensorwise_scales(q, k, v, scales, cu_seqlens_q=None):
+    _catlass_utils.require_fp8_inputs(q, k, v)
+    if q.dim() == 3:
+        if cu_seqlens_q is None:
+            raise ValueError("packed tensorwise Q requires cu_seqlens_q")
+        batch = cu_seqlens_q.numel() - 1
+    else:
+        batch = q.shape[0]
+    for scale in scales:
+        if scale is None:
+            continue
+        if not isinstance(scale, torch.Tensor):
+            raise TypeError("TensorwiseScales members must be tensors or None")
+        if scale.dtype != torch.float32 or scale.device != q.device:
+            raise ValueError("TensorwiseScales must be FP32 on the query device")
+        if scale.shape != (batch, k.shape[-2]):
+            raise ValueError("TensorwiseScales must have shape [batch, num_kv_heads]")
+        if scale.requires_grad:
+            raise NotImplementedError("Ascend950 V4 FP8 supports inference forward only")
+
+
 def flash_attn_func(
     q,
     k,
@@ -992,10 +1084,26 @@ def flash_attn_func(
     block_sparse_tensors=None,
     block_sparse_tensors_bwd=None,
     return_lse: bool = False,
-    scheduler_metadata: Optional[torch.Tensor] = None,
-    disable_scheduler_metadata: bool = False,
+    gather_bwd_recompute_p: bool = False,
+    gather_bwd_token_chunk: Optional[int] = None,
+    config: None = None,
+    scales: TensorwiseScales | BlockScales | None = None,
 ):
-    if _catlass_utils.has_flex(
+    """Attention with optional FP8 dequantization scales.
+
+    TensorwiseScales uses native AscendC FP32 descales and rejects Flex features.
+    BlockScales uses MXFP8 group32 DSL attention. None keeps existing dispatch.
+    ``config`` is reserved; only ``None`` is supported.
+    ``gather_bwd_recompute_p`` / ``gather_bwd_token_chunk`` are not supported on NPU.
+    """
+    if gather_bwd_recompute_p or gather_bwd_token_chunk is not None:
+        raise NotImplementedError("Ascend 950 FA4 does not support gather_bwd_* options")
+    if config is not None:
+        raise NotImplementedError("Ascend 950 FA4 supports only config=None; tuning is reserved")
+    if scales is not None and not isinstance(scales, TensorwiseScales):
+        _catlass_utils.require_fp8_inputs(q, k, v)
+        _catlass_utils.require_mxfp8_scales(scales)
+    if isinstance(scales, BlockScales) or _catlass_utils.has_flex(
         score_mod=score_mod,
         score_mod_bwd=score_mod_bwd,
         mask_mod=mask_mod,
@@ -1004,6 +1112,8 @@ def flash_attn_func(
         aux_tensors=aux_tensors,
         aux_scalars=aux_scalars,
     ):
+        if isinstance(scales, TensorwiseScales):
+            raise NotImplementedError("FA4 Flex attention does not support TensorwiseScales")
         return _catlass_utils.attention(
             q,
             k,
@@ -1027,9 +1137,10 @@ def flash_attn_func(
             block_sparse_tensors=block_sparse_tensors,
             block_sparse_tensors_bwd=block_sparse_tensors_bwd,
             return_lse=return_lse,
-            scheduler_metadata=scheduler_metadata,
-            disable_scheduler_metadata=disable_scheduler_metadata,
+            scales=scales,
         )
+    if isinstance(scales, TensorwiseScales):
+        _require_tensorwise_scales(q, k, v, scales)
     # Empty aux containers are equivalent to omitted auxiliary inputs.
     aux_tensors = aux_scalars = None
     if q.dtype == torch.float8_e4m3fn:
@@ -1059,8 +1170,7 @@ def flash_attn_func(
         block_sparse_tensors,
         block_sparse_tensors_bwd,
         return_lse,
-        scheduler_metadata,
-        disable_scheduler_metadata,
+        *((scales.q, scales.k, scales.v) if isinstance(scales, TensorwiseScales) else ()),
     )
 
 
@@ -1180,8 +1290,9 @@ def _flash_attn_forward_fake(
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Metadata-only fake for V4 A3 forward. Returns 4-tuple."""
+    build_scheduler_metadata: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Metadata-only fake for V4 A3 forward returning (out, softmax_lse)."""
     is_varlen_q = cu_seqlens_q is not None
     head_size_v = v.shape[-1]
     out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
@@ -1227,10 +1338,7 @@ def _flash_attn_forward_fake(
         else:
             softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
 
-    # Real mha_fwd currently always returns empty accum tensors.
-    out_accum = torch.empty((0,), dtype=torch.float32, device=q.device)
-    softmax_lse_accum = torch.empty((0,), dtype=torch.float32, device=q.device)
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 def flash_attn_varlen_func(
@@ -1264,8 +1372,21 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     scheduler_metadata: Optional[torch.Tensor] = None,
     disable_scheduler_metadata: bool = False,
+    config: None = None,
+    scales: TensorwiseScales | BlockScales | None = None,
 ):
-    if _catlass_utils.has_flex(
+    """Attention with optional FP8 dequantization scales.
+
+    TensorwiseScales uses native AscendC FP32 descales and rejects Flex features.
+    BlockScales uses MXFP8 group32 DSL attention. None keeps existing dispatch.
+    ``config`` is reserved; only ``None`` is supported.
+    """
+    if config is not None:
+        raise NotImplementedError("Ascend 950 FA4 supports only config=None; tuning is reserved")
+    if scales is not None and not isinstance(scales, TensorwiseScales):
+        _catlass_utils.require_fp8_inputs(q, k, v)
+        _catlass_utils.require_mxfp8_scales(scales)
+    if isinstance(scales, BlockScales) or _catlass_utils.has_flex(
         score_mod=score_mod,
         score_mod_bwd=score_mod_bwd,
         mask_mod=mask_mod,
@@ -1273,6 +1394,8 @@ def flash_attn_varlen_func(
         aux_tensors=aux_tensors,
         aux_scalars=aux_scalars,
     ):
+        if isinstance(scales, TensorwiseScales):
+            raise NotImplementedError("FA4 Flex attention does not support TensorwiseScales")
         return _catlass_utils.attention(
             q,
             k,
@@ -1305,7 +1428,10 @@ def flash_attn_varlen_func(
             return_lse=return_lse,
             scheduler_metadata=scheduler_metadata,
             disable_scheduler_metadata=disable_scheduler_metadata,
+            scales=scales,
         )
+    if isinstance(scales, TensorwiseScales):
+        _require_tensorwise_scales(q, k, v, scales, cu_seqlens_q)
     # Empty aux containers are equivalent to omitted auxiliary inputs.
     aux_tensors = aux_scalars = None
     if q.dtype == torch.float8_e4m3fn:
@@ -1344,152 +1470,5 @@ def flash_attn_varlen_func(
         return_lse,
         scheduler_metadata,
         disable_scheduler_metadata,
-    )
-
-
-class TensorwiseScales(NamedTuple):
-    """Dequantization tensors for Q, K and V.
-
-    The MXFP8 attention backend expects all three operands' E8M0 group
-    scales, encoded as uint8 or float8_e8m0fnu.
-    """
-
-    q: Optional[torch.Tensor] = None
-    k: Optional[torch.Tensor] = None
-    v: Optional[torch.Tensor] = None
-
-
-def flash_attn_func_with_quant(
-    q,
-    k,
-    v,
-    scales: TensorwiseScales,
-    qv=None,
-    gather_kv_indices=None,
-    softmax_scale=None,
-    causal: bool = False,
-    window_size=(-1, -1),
-    learnable_sink=None,
-    softcap=0.0,
-    num_splits=1,
-    pack_gqa=None,
-    deterministic: bool = False,
-    score_mod=None,
-    score_mod_bwd=None,
-    mask_mod=None,
-    aux_tensors=None,
-    aux_scalars=None,
-    block_sparse_tensors=None,
-    block_sparse_tensors_bwd=None,
-    return_lse: bool = False,
-    scheduler_metadata: Optional[torch.Tensor] = None,
-    disable_scheduler_metadata: bool = False,
-):
-    """Quantized fixed-length attention for prequantized E4M3FN inputs.
-
-    Supply all three E8M0 dequantization tensors in scales for MXFP8.
-    """
-    _catlass_utils.require_fp8_inputs(q, k, v)
-    _catlass_utils.require_mxfp8_scales(scales)
-    return _catlass_utils.attention(
-        q,
-        k,
-        v,
-        varlen=False,
-        qv=qv,
-        gather_kv_indices=gather_kv_indices,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        window_size=window_size,
-        learnable_sink=learnable_sink,
-        softcap=softcap,
-        num_splits=num_splits,
-        pack_gqa=pack_gqa,
-        deterministic=deterministic,
-        score_mod=score_mod,
-        score_mod_bwd=score_mod_bwd,
-        mask_mod=mask_mod,
-        aux_tensors=aux_tensors,
-        aux_scalars=aux_scalars,
-        block_sparse_tensors=block_sparse_tensors,
-        block_sparse_tensors_bwd=block_sparse_tensors_bwd,
-        return_lse=return_lse,
-        scheduler_metadata=scheduler_metadata,
-        disable_scheduler_metadata=disable_scheduler_metadata,
-        scales=scales,
-    )
-
-
-def flash_attn_varlen_func_with_quant(
-    q,
-    k,
-    v,
-    scales: TensorwiseScales,
-    qv=None,
-    cu_seqlens_q: Optional[torch.Tensor] = None,
-    cu_seqlens_k: Optional[torch.Tensor] = None,
-    max_seqlen_q: Optional[int] = None,
-    max_seqlen_k: Optional[int] = None,
-    min_seqlen_k: Optional[int] = None,
-    seqused_q=None,
-    seqused_k=None,
-    gather_kv_indices: Optional[torch.Tensor] = None,
-    page_table: Optional[torch.Tensor] = None,
-    softmax_scale=None,
-    causal: bool = False,
-    window_size=(-1, -1),
-    learnable_sink: Optional[torch.Tensor] = None,
-    softcap=0.0,
-    num_splits=0,
-    pack_gqa=None,
-    deterministic: bool = False,
-    score_mod=None,
-    score_mod_bwd=None,
-    mask_mod=None,
-    block_sparse_tensors=None,
-    aux_tensors=None,
-    aux_scalars=None,
-    return_lse: bool = False,
-    scheduler_metadata: Optional[torch.Tensor] = None,
-    disable_scheduler_metadata: bool = False,
-):
-    """Quantized variable-length attention for prequantized E4M3FN inputs.
-
-    Supply all three E8M0 dequantization tensors in scales for MXFP8.
-    """
-    _catlass_utils.require_fp8_inputs(q, k, v)
-    _catlass_utils.require_mxfp8_scales(scales)
-    return _catlass_utils.attention(
-        q,
-        k,
-        v,
-        varlen=True,
-        qv=qv,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        min_seqlen_k=min_seqlen_k,
-        seqused_q=seqused_q,
-        seqused_k=seqused_k,
-        gather_kv_indices=gather_kv_indices,
-        page_table=page_table,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        window_size=window_size,
-        learnable_sink=learnable_sink,
-        softcap=softcap,
-        num_splits=num_splits,
-        pack_gqa=pack_gqa,
-        deterministic=deterministic,
-        score_mod=score_mod,
-        score_mod_bwd=score_mod_bwd,
-        mask_mod=mask_mod,
-        block_sparse_tensors=block_sparse_tensors,
-        aux_tensors=aux_tensors,
-        aux_scalars=aux_scalars,
-        return_lse=return_lse,
-        scheduler_metadata=scheduler_metadata,
-        disable_scheduler_metadata=disable_scheduler_metadata,
-        scales=scales,
+        *((scales.q, scales.k, scales.v) if isinstance(scales, TensorwiseScales) else ()),
     )

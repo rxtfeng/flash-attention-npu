@@ -1,12 +1,19 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef KERNEL_COMMON
 #define KERNEL_COMMON
 
+#include "fused_task.h"
 #include "tilingdata.h"
 
 namespace KernelCommon {
@@ -16,7 +23,7 @@ constexpr uint32_t PV_READY_ID = 3;
 constexpr uint32_t PRE_LAUNCH = 2;
 constexpr uint32_t N_SPLIT_HELPER = 2;
 constexpr uint32_t MAX_KV_STACK_LEN = 512;
-constexpr uint32_t Q_TILE_CEIL = 128;
+constexpr uint32_t Q_TILE_CEIL = fa_fused::Q_ROWS;
 constexpr uint32_t WORKSPACE_BLOCK_SIZE_DB = Q_TILE_CEIL * MAX_KV_STACK_LEN;
 constexpr uint32_t L1_MAX_SIZE = 524288;
 constexpr uint32_t L1_MAX_N_NUM = 128;
@@ -86,6 +93,9 @@ struct FAIKernelParams {
     // BNSD only: the allocated KV sequence length (S_alloc = k.size(2)), i.e. the
     // KV head-plane stride in tokens. Unused (0) for BSND / TND.
     int64_t kvSeqlenAllocated;
+    // MLA absorbed decode only: the latent (nope) query. nullptr selects the
+    // regular non-MLA QK head dim.
+    GM_ADDR qv;
 
     __aicore__ inline FAIKernelParams() {}
 
@@ -93,10 +103,11 @@ struct FAIKernelParams {
                                       GM_ADDR actualQseqlen_, GM_ADDR actualKvseqlen_, GM_ADDR o_, GM_ADDR lse_,
                                       GM_ADDR workSpace_, FAInferTilingParams tiling_, GM_ADDR kNew_ = nullptr,
                                       GM_ADDR vNew_ = nullptr, GM_ADDR seqUsedQ_ = nullptr,
-                                      GM_ADDR seqUsedKv_ = nullptr, int64_t kvSeqlenAllocated_ = 0)
+                                      GM_ADDR seqUsedKv_ = nullptr, int64_t kvSeqlenAllocated_ = 0,
+                                      GM_ADDR qv_ = nullptr)
         : q(q_), k(k_), v(v_), mask(mask_), blockTables(blockTables_), actualQseqlen(actualQseqlen_),
           actualKvseqlen(actualKvseqlen_), o(o_), lse(lse_), workSpace(workSpace_), tiling(tiling_), kNew(kNew_),
-          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), kvSeqlenAllocated(kvSeqlenAllocated_)
+          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), kvSeqlenAllocated(kvSeqlenAllocated_), qv(qv_)
     {}
 };
 

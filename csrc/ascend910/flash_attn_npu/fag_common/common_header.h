@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef INCLUDE_COMMON_HEADER_H
 #define INCLUDE_COMMON_HEADER_H
@@ -10,7 +16,11 @@
 #include <limits>
 #include <type_traits>
 #include <cstdint>
+// Host TUs get GM_ADDR/__aicore__ vocabulary from this extension's host_compat.hpp
+// (force-included by the build); only the ASC frontend needs kernel_operator.h.
+#if defined(__CCE__)
 #include "kernel_operator.h"
+#endif
 
 #define SET_FLAG(trigger, waiter, e) AscendC::SetFlag<AscendC::HardEvent::trigger##_##waiter>((e))
 #define WAIT_FLAG(trigger, waiter, e) AscendC::WaitFlag<AscendC::HardEvent::trigger##_##waiter>((e))
@@ -61,6 +71,7 @@ struct AddrInfo {
     // Absolute S1/S2 block indices for causal in-rectangle skips (Cube3 ROW_4 packing).
     int32_t S1Idx = 0;
     int32_t S2Idx = 0;
+    int32_t firstKTile = 0;
     // 1 = MASK_CAUSAL (enable S1Idx/S2Idx skips in Cube3); 0 = NO_MASK.
     int32_t isCausal = 0;
 };
@@ -87,12 +98,14 @@ struct VecBlockInfo {
 struct VecAddrInfo {
     int32_t taskId;
     int32_t blockLength = 0;
+    int32_t firstQueryPair = 0;
     VecBlockInfo VecBlkInfo[16];
 };
 
 constexpr uint32_t CUBE2VEC = 7;
 constexpr uint32_t VEC2CUBE = 8;
 constexpr uint32_t CUBE2POST = 9;
+constexpr uint32_t VECTOR_QUERY_PAIR_READY = 11;
 
 template <typename T>
 constexpr T T_MAX = std::numeric_limits<T>::max();
@@ -101,6 +114,38 @@ template <typename T>
 __aicore__ inline T Min(const T lhs, const T rhs)
 {
     return lhs < rhs ? lhs : rhs;
+}
+
+// The two vector cores leave their BF16/FP16 rows in the corresponding
+// halves of the FP32 score tile. Convert both halves to one L1 fractal.
+template <typename T>
+__aicore__ inline void LoadVectorScoreTile(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t rows,
+                                           uint32_t columns, uint32_t alignedRows)
+{
+    constexpr uint32_t rowStride = 128;
+    constexpr uint32_t fractalWidth = 16;
+    const uint32_t upperRows = (rows + 1) / 2;
+    const uint32_t lowerRows = rows - upperRows;
+    AscendC::Nd2NzParams params{1,
+                                static_cast<uint16_t>(upperRows),
+                                static_cast<uint16_t>(columns),
+                                0,
+                                rowStride,
+                                static_cast<uint16_t>(alignedRows),
+                                1,
+                                0};
+    if (rows == rowStride) {
+        params.ndNum = 2;
+        params.srcNdMatrixStride = 2 * upperRows * rowStride;
+        params.dstNzMatrixStride = upperRows * fractalWidth;
+        AscendC::DataCopy(dst, src, params);
+        return;
+    }
+    AscendC::DataCopy(dst, src, params);
+    if (lowerRows > 0) {
+        params.nValue = lowerRows;
+        AscendC::DataCopy(dst[upperRows * fractalWidth], src[2 * upperRows * rowStride], params);
+    }
 }
 
 enum class MaskType : uint32_t {

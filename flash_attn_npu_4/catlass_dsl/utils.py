@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Minghua Shen.
+
 """FA4 input checks, backend initialization and attention routing.
 
 Routing is available without CATLASS. Native dependencies and graph operators
@@ -29,12 +31,16 @@ def require_fp8_inputs(q, k, v):
 
 
 def require_mxfp8_scales(scales):
-    from .. import TensorwiseScales
+    from .. import BlockScales, TensorwiseScales
 
     if scales is None:
-        raise ValueError("MXFP8 requires scales=TensorwiseScales(q=..., k=..., v=...)")
-    if not isinstance(scales, TensorwiseScales):
-        raise TypeError("scales must be a TensorwiseScales instance")
+        raise ValueError("MXFP8 requires scales=BlockScales(q=..., k=..., v=...)")
+    if isinstance(scales, TensorwiseScales):
+        raise NotImplementedError(
+            "FA4 Flex attention does not support TensorwiseScales; use BlockScales for MXFP8"
+        )
+    if not isinstance(scales, BlockScales):
+        raise TypeError("scales must be a BlockScales instance")
     if any(t is None for t in scales):
         raise ValueError("MXFP8 requires all three tensors in scales.q, scales.k and scales.v")
 
@@ -148,31 +154,6 @@ def has_flex(
     )
 
 
-class _VarlenOutputs(torch.autograd.Function):
-    """Preserve the legacy four-output ABI without a slice-backward branch."""
-
-    @staticmethod
-    def forward(ctx, out, lse):
-        ctx.set_materialize_grads(False)
-        ctx.save_for_backward(out)
-        return (
-            out,
-            lse,
-            out.new_empty(0, dtype=torch.float32),
-            out.new_empty(0, dtype=torch.float32),
-        )
-
-    @staticmethod
-    def backward(ctx, dout, dlse, dout_accum, dlse_accum):
-        if dout is None and (dout_accum is not None or dlse_accum is not None):
-            (out,) = ctx.saved_tensors
-            # Keep accumulation-only losses connected with a zero gradient.
-            # Broadcast a scalar so NPU Inductor never needs to fill a buffer
-            # using a dynamic numel; the attention backward materializes it.
-            dout = out.new_zeros(()).expand_as(out)
-        return dout, dlse
-
-
 def attention(
     q,
     k,
@@ -203,15 +184,9 @@ def attention(
     window = tuple(None if bound is None or bound < 0 else bound for bound in window_size)
     from . import interface
 
+    entry = interface.flash_attn_varlen_func if varlen else interface.flash_attn_func
     if scales is not None:
-        entry = (
-            interface.flash_attn_varlen_func_with_quant
-            if varlen
-            else interface.flash_attn_func_with_quant
-        )
         options["scales"] = scales
-    else:
-        entry = interface.flash_attn_varlen_func if varlen else interface.flash_attn_func
     out, lse = entry(
         q,
         k,
@@ -221,10 +196,4 @@ def attention(
         return_lse=return_lse,
         **options,
     )
-    if not return_lse:
-        return out
-    if not varlen:
-        return out, lse
-    # Differentiable empty views create a full-size slice-backward/add branch.
-    # torch_npu 2.9 Inductor freezes its numel at the first dynamic input shape.
-    return _VarlenOutputs.apply(out, lse)
+    return (out, lse) if return_lse else out

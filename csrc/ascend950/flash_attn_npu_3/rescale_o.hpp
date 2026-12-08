@@ -1,8 +1,14 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef EPILOGUE_BLOCK_BLOCK_EPILOGUE_FLASH_ATTENTION_RESCALE_O_HPP_T
 #define EPILOGUE_BLOCK_BLOCK_EPILOGUE_FLASH_ATTENTION_RESCALE_O_HPP_T
@@ -64,10 +70,16 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         goUbTensor32 = resource.ubBuf.template GetBufferByByte<ElementOTmp>(GO_UB_TENSOR_OFFSET);
         goUbTensor16 = resource.ubBuf.template GetBufferByByte<ElementO>(GO_UB_TENSOR_OFFSET);
-        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(GL_UB_TENSOR_OFFSET);
-        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(LM_UB_TENSOR_OFFSET);
-        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(GM_UB_TENSOR_OFFSET);
+        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
         dmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(DM_UB_TENSOR_OFFSET);
+        for (uint32_t i = 0; i < fa950_plan::STATS_TASK_STAGES; ++i) {
+            lmSlotByteOff_[i] = LM_UB_TENSOR_OFFSET + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            gmSlotByteOff_[i] = GM_UB_TENSOR_OFFSET + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            glSlotByteOff_[i] = GL_UB_TENSOR_OFFSET + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+        }
+        SetStatsSlot(0U);
     }
 
     __aicore__ inline BlockEpilogue(Arch::Resource<ArchTag>& resource, const UBufTileHelper& ub)
@@ -78,10 +90,16 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         goUbTensor32 = resource.ubBuf.template GetBufferByByte<ElementOTmp>(ub.goStartOffset);
         goUbTensor16 = resource.ubBuf.template GetBufferByByte<ElementO>(ub.goStartOffset);
-        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lmStartOffset);
-        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.gmStartOffset);
+        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
         dmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.dmStartOffset);
-        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.glStartOffset);
+        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        for (uint32_t i = 0; i < fa950_plan::STATS_TASK_STAGES; ++i) {
+            lmSlotByteOff_[i] = ub.lmStartOffset + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            gmSlotByteOff_[i] = ub.gmStartOffset + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            glSlotByteOff_[i] = ub.glStartOffset + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+        }
+        SetStatsSlot(0U);
     }
 
     template <class Resource>
@@ -93,10 +111,30 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         goUbTensor32 = resource.ubBuf.template GetBufferByByte<ElementOTmp>(ub.go);
         goUbTensor16 = resource.ubBuf.template GetBufferByByte<ElementO>(ub.go);
-        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lm);
-        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.gm);
+        lmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        gmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
         dmUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.dm);
-        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.gl);
+        glUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(0);
+        if (ub.lseBytes != 0U) {
+            lseOutUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lse);
+            hasLseScratch_ = true;
+        }
+        for (uint32_t i = 0; i < fa950_plan::STATS_TASK_STAGES; ++i) {
+            lmSlotByteOff_[i] = ub.lm + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            gmSlotByteOff_[i] = ub.gm + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+            glSlotByteOff_[i] = ub.gl + i * fa950_plan::STATS_SLOT_ELEM_NUM * sizeof(float);
+        }
+        SetStatsSlot(0U);
+    }
+
+    // Read the statistics of the task that produced this delayed PV tile.
+    // Three integer stores; the LocalTensor objects stay at the UB base so the
+    // AIV scalar path does not copy 96 B descriptors per KV tile.
+    __aicore__ inline void SetStatsSlot(uint32_t slot)
+    {
+        lmByteOff_ = lmSlotByteOff_[slot];
+        gmByteOff_ = gmSlotByteOff_[slot];
+        glByteOff_ = glSlotByteOff_[slot];
     }
 
     template <uint32_t MODE, pipe_t PIPE>
@@ -183,7 +221,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
 
         __ubuf__ ElementOTmp* goUb = (__ubuf__ ElementOTmp*)goUbTensor32.GetPhyAddr();
         __ubuf__ ElementOTmp* loUb = (__ubuf__ ElementOTmp*)loUbTensor[ubOTmpBufId].GetPhyAddr();
-        __ubuf__ ElementOTmp* glUb = (__ubuf__ ElementOTmp*)glUbTensor32.GetPhyAddr();
+        __ubuf__ ElementOTmp* glUb = (__ubuf__ ElementOTmp*)GlAddr();
         __ubuf__ ElementOTmp* dmUb =
             (__ubuf__ ElementOTmp*)dmUbTensor32[curTileMod * DM_UB_GLOBAL_ELEM_NUM].GetPhyAddr();
 
@@ -214,8 +252,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         if (isLastKvSTile) {
             AscendC::PipeBarrier<PIPE_V>();
             if (writePartial) {
-                ComputeLse((__ubuf__ float*)glUbTensor32.GetPhyAddr(), (__ubuf__ float*)gmUbTensor32.GetPhyAddr(),
-                           (__ubuf__ float*)lmUbTensor32.GetPhyAddr(), rowNumCurSubCore);
+                ComputeLse((__ubuf__ float*)GlAddr(), (__ubuf__ float*)GmAddr(), (__ubuf__ float*)LmAddr(),
+                           rowNumCurSubCore);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -231,7 +269,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                 const uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
                 const uint64_t partialLseRow = (static_cast<uint64_t>(partialId) * 2U + subBlockIdx) * fdLseSubStride;
                 AscendC::DataCopyPad(
-                    gPartialLse[partialLseRow], lmUbTensor32,
+                    gPartialLse[partialLseRow], lmUbTensor32[lmByteOff_ / sizeof(float)],
                     AscendC::DataCopyExtParams(1, static_cast<uint32_t>(rowNumCurSubCore * sizeof(float)), 0, 0, 0));
                 // LM is also the next base task's online-softmax max buffer.
                 // Protect this DMA read before returning to that softmax;
@@ -258,6 +296,171 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                 if (!skipOutput) {
                     copyUbToGmO(gOTensorTlaTile, ubOTensorTla);
                 }
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+    }
+
+    // D512 first-piece copy: LO rows use loCols stride, GO rows goStride.
+    template <typename T>
+    __simd_vf__ static inline void CopyPieceD512(__ubuf__ T* goUb, __ubuf__ T* loUb, uint32_t row, uint32_t goStride,
+                                                 uint32_t loCols)
+    {
+        using namespace AscendC::MicroAPI;
+        const uint32_t VL_ELEM_NUM = 64;
+        RegTensor<float> lo0;
+        RegTensor<float> lo1;
+        MaskReg full = CreateMask<float, MaskPattern::ALL>();
+        for (uint32_t i = 0; i < row; ++i) {
+            LoadAlign<T, LoadDist::DIST_NORM>(lo0, loUb + i * loCols);
+            LoadAlign<T, LoadDist::DIST_NORM>(lo1, loUb + i * loCols + VL_ELEM_NUM);
+            StoreAlign<T, StoreDist::DIST_NORM_B32>(goUb + i * goStride, lo0, full);
+            StoreAlign<T, StoreDist::DIST_NORM_B32>(goUb + i * goStride + VL_ELEM_NUM, lo1, full);
+        }
+    }
+
+    // D512 piece update: GO[:, piece] = dm * GO[:, piece] + LO.
+    template <typename T>
+    __simd_vf__ static inline void RescalePieceD512(__ubuf__ T* goUb, __ubuf__ T* loUb, __ubuf__ T* dmUb, uint32_t row,
+                                                    uint32_t goStride, uint32_t loCols)
+    {
+        using namespace AscendC::MicroAPI;
+        const uint32_t VL_ELEM_NUM = 64;
+        RegTensor<float> dm, go0, go1, lo0, lo1, mul0, mul1, out0, out1;
+        MaskReg full = CreateMask<float, MaskPattern::ALL>();
+        for (uint32_t i = 0; i < row; ++i) {
+            LoadAlign<T, LoadDist::DIST_BRC_B32>(dm, dmUb + i);
+            __ubuf__ T* go = goUb + i * goStride;
+            __ubuf__ T* lo = loUb + i * loCols;
+            LoadAlign<T, LoadDist::DIST_NORM>(go0, go);
+            LoadAlign<T, LoadDist::DIST_NORM>(go1, go + VL_ELEM_NUM);
+            LoadAlign<T, LoadDist::DIST_NORM>(lo0, lo);
+            LoadAlign<T, LoadDist::DIST_NORM>(lo1, lo + VL_ELEM_NUM);
+            Mul(mul0, go0, dm, full);
+            Mul(mul1, go1, dm, full);
+            Add(out0, mul0, lo0, full);
+            Add(out1, mul1, lo1, full);
+            StoreAlign<T, StoreDist::DIST_NORM_B32>(go, out0, full);
+            StoreAlign<T, StoreDist::DIST_NORM_B32>(go + VL_ELEM_NUM, out1, full);
+        }
+    }
+
+    // D512 final normalization over all 512 columns: GO = GO / GL. Runs only
+    // after every column piece completed its FP32 update, so it never aliases
+    // a live LO piece.
+    template <typename T>
+    __simd_vf__ static inline void NormalizeD512(__ubuf__ T* goUb, __ubuf__ T* glUb, uint32_t row, uint32_t goStride)
+    {
+        using namespace AscendC::MicroAPI;
+        const uint32_t VL_ELEM_NUM = 64;
+        const uint32_t COLS_PER_ROW = 512;
+        RegTensor<float> gl, val, out;
+        MaskReg full = CreateMask<float, MaskPattern::ALL>();
+        for (uint32_t i = 0; i < row; ++i) {
+            LoadAlign<T, LoadDist::DIST_BRC_B32>(gl, glUb + i);
+            __ubuf__ T* go = goUb + i * goStride;
+            for (uint32_t c = 0; c < COLS_PER_ROW; c += VL_ELEM_NUM) {
+                LoadAlign<T, LoadDist::DIST_NORM>(val, go + c);
+                Div(out, val, gl, full);
+                StoreAlign<T, StoreDist::DIST_NORM_B32>(go + c, out, full);
+            }
+        }
+    }
+
+    // D512 PV consumption: four 128-column pieces land in the single LO slot.
+    // Each piece completes one ready/free round with the AIC; zero-row AIVs
+    // still finish all four rounds. The GO FP32 accumulator is updated piece
+    // by piece; normalization, whole-block cast and the existing output/LSE
+    // paths run once after the last piece.
+    template <class TensorDst>
+    __aicore__ inline void
+    SubCoreComputeD512(TensorDst& gOTensorTlaTile, uint32_t rowNumCurSubCore, uint32_t colNumCurSubCore,
+                       uint32_t colStride, uint32_t curTileMod, bool isFirstKvSTile, bool isLastKvSTile,
+                       Arch::CrossCoreFlag pvReadyFlag, uint32_t zeroRowCount, bool groupedOutput,
+                       uint32_t rowOffsetCurSubCore, uint32_t qSBlockSize, int32_t delStartRow, int32_t delEndRow,
+                       uint32_t qSeqlen, uint32_t qSTileStart, AscendC::GlobalTensor<float> gPartialO,
+                       AscendC::GlobalTensor<float> gPartialLse, bool writePartial, uint32_t partialId,
+                       uint32_t fdRowCapacity, uint32_t fdLseSubStride)
+    {
+        constexpr uint32_t PIECES = 4U;
+        constexpr uint32_t LO_COLS = 128U;
+        __ubuf__ ElementOTmp* goUb = (__ubuf__ ElementOTmp*)goUbTensor32.GetPhyAddr();
+        __ubuf__ ElementOTmp* loUb = (__ubuf__ ElementOTmp*)loUbTensor[0].GetPhyAddr();
+        __ubuf__ ElementOTmp* glUb = (__ubuf__ ElementOTmp*)GlAddr();
+        __ubuf__ ElementOTmp* dmUb =
+            (__ubuf__ ElementOTmp*)dmUbTensor32[curTileMod * DM_UB_GLOBAL_ELEM_NUM].GetPhyAddr();
+
+        for (uint32_t piece = 0U; piece < PIECES; ++piece) {
+            WaitCrossCoreSync<4, PIPE_V>(pvReadyFlag);
+            if (piece == 0U) {
+                // GO is reusable only after the previous output DMA read it.
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+            }
+            if (rowNumCurSubCore > 0U) {
+                if (isFirstKvSTile) {
+                    CopyPieceD512<ElementOTmp>(goUb + piece * LO_COLS, loUb, rowNumCurSubCore, colStride, LO_COLS);
+                } else {
+                    RescalePieceD512<ElementOTmp>(goUb + piece * LO_COLS, loUb, dmUb, rowNumCurSubCore, colStride,
+                                                  LO_COLS);
+                }
+            }
+            SetCrossCoreSync<4, PIPE_V>(pvReadyFlag);
+        }
+        if (!isLastKvSTile) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+            return;
+        }
+        if (rowNumCurSubCore == 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+            return;
+        }
+        // All 512 columns hold their final FP32 accumulator now: normalize
+        // once with the task's final GL, then reuse the established cast,
+        // masked-row zeroing and output paths on the complete GO block.
+        NormalizeD512<ElementOTmp>(goUb, glUb, rowNumCurSubCore, colStride);
+        AscendC::PipeBarrier<PIPE_V>();
+        if (zeroRowCount > 0U) {
+            AscendC::Duplicate(goUbTensor32, static_cast<ElementOTmp>(0), zeroRowCount * colStride);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        if (writePartial) {
+            ComputeLse((__ubuf__ float*)GlAddr(), (__ubuf__ float*)GmAddr(), (__ubuf__ float*)LmAddr(),
+                       rowNumCurSubCore);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            const uint64_t partialORow =
+                (static_cast<uint64_t>(partialId) * fdRowCapacity + rowOffsetCurSubCore) * colNumCurSubCore;
+            // Keep normalized partial O in FP32 through the combine.
+            const uint32_t srcStride = (colStride - RoundUp(colNumCurSubCore, FLOAT_BLOCK_SIZE)) / FLOAT_BLOCK_SIZE;
+            AscendC::DataCopyPad(gPartialO[partialORow], goUbTensor32,
+                                 AscendC::DataCopyExtParams(rowNumCurSubCore,
+                                                            static_cast<uint32_t>(colNumCurSubCore * sizeof(float)),
+                                                            srcStride, 0, 0));
+            const uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+            const uint64_t partialLseRow = (static_cast<uint64_t>(partialId) * 2U + subBlockIdx) * fdLseSubStride;
+            AscendC::DataCopyPad(
+                gPartialLse[partialLseRow], lmUbTensor32[lmByteOff_ / sizeof(float)],
+                AscendC::DataCopyExtParams(1, static_cast<uint32_t>(rowNumCurSubCore * sizeof(float)), 0, 0, 0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
+        } else {
+            if (std::is_same<ElementO, bfloat16_t>::value) {
+                AscendC::Cast(goUbTensor16, goUbTensor32, AscendC::RoundMode::CAST_RINT, rowNumCurSubCore * colStride);
+            } else {
+                AscendC::Cast(goUbTensor16, goUbTensor32, AscendC::RoundMode::CAST_NONE, rowNumCurSubCore * colStride);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            ZeroInvalidSwaRows(rowNumCurSubCore, colStride, rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow,
+                               qSeqlen, qSTileStart);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            auto ubOLayoutTla = tla::MakeLayout(tla::MakeShape(rowNumCurSubCore, colNumCurSubCore),
+                                                tla::MakeStride(colStride, tla::Int<1>{}));
+            auto ubOTensorTla = tla::MakeTensor(goUbTensor16, ubOLayoutTla, Arch::PositionUB{});
+            if (!groupedOutput) {
+                copyUbToGmO(gOTensorTlaTile, ubOTensorTla);
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
@@ -352,17 +555,30 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         if (rowCount == 0U) {
             return;
         }
+        if (hasLseScratch_ && qNBlockSize == 1U && fullyMaskedRowsPerHead == 0U &&
+            (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen)))) {
+            // The dedicated 256-byte scratch keeps LSE independent of the
+            // preceding O DMA: no wait for MTE3_V(4) and no GO aliasing.
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+            ComputeLse((__ubuf__ float*)GlAddr(), (__ubuf__ float*)GmAddr(),
+                       (__ubuf__ float*)lseOutUbTensor32.GetPhyAddr(), rowCount);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
+            AscendC::DataCopyPad(gLse[rowStart], lseOutUbTensor32,
+                                 AscendC::DataCopyExtParams(1, rowCount * sizeof(float), 0, 0, 0));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
+            return;
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         AscendC::PipeBarrier<PIPE_V>();
-        ComputeLse((__ubuf__ float*)glUbTensor32.GetPhyAddr(), (__ubuf__ float*)gmUbTensor32.GetPhyAddr(),
-                   (__ubuf__ float*)lmUbTensor32.GetPhyAddr(), rowCount);
+        ComputeLse((__ubuf__ float*)GlAddr(), (__ubuf__ float*)GmAddr(), (__ubuf__ float*)LmAddr(), rowCount);
         AscendC::PipeBarrier<PIPE_V>();
         // Brcb expands each scalar LSE into one contiguous 32-byte block.
         // That block-aligned source is required by DataCopyPad for its 4-byte
         // strided GM stores.
         AscendC::Brcb(goUbTensor32.template ReinterpretCast<uint32_t>(),
-                      lmUbTensor32.template ReinterpretCast<uint32_t>(), CeilDiv(rowCount, FLOAT_BLOCK_SIZE),
-                      AscendC::BrcbRepeatParams(1, 8));
+                      lmUbTensor32[lmByteOff_ / sizeof(float)].template ReinterpretCast<uint32_t>(),
+                      CeilDiv(rowCount, FLOAT_BLOCK_SIZE), AscendC::BrcbRepeatParams(1, 8));
         AscendC::PipeBarrier<PIPE_V>();
         if (fullyMaskedRowsPerHead != 0U) {
             if (qNBlockSize == 1U) {
@@ -722,7 +938,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                int32_t delEndRow = 0, uint32_t qSeqlen = 0, uint32_t qSTileStart = 0,
                AscendC::GlobalTensor<float> gPartialO = {}, AscendC::GlobalTensor<float> gPartialLse = {},
                bool writePartial = false, uint32_t partialId = 0, uint32_t fdRowCapacity = 0,
-               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f)
+               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f, bool d512Mode = false)
     {
         if constexpr (FULL_QUANT_FP8) {
             vDequantScale_ = vDequantScale;
@@ -756,7 +972,12 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         uint32_t ubOTmpBufId = gatheredKvSTileIdx % otmpStages_;
         uint32_t vlElemNum = AscendC::GetVecLen() / sizeof(ElementOTmp);
         bool headdimAligned64 = (colNumOri % 64 == 0);
-        if (rowNumCurSubCore > 0) {
+        if (d512Mode) {
+            SubCoreComputeD512(gOTensorTlaTile, rowNumCurSubCore, colNumCurSubCore, colStrideCurSubCore, curTileMod,
+                               isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount, qNBlockSize > 1U,
+                               rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart,
+                               gPartialO, gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride);
+        } else if (rowNumCurSubCore > 0) {
             if (colNumCurSubCore <= vlElemNum) {
                 if (headdimAligned64) {
                     SubCoreCompute<64, true>(gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId,
@@ -837,6 +1058,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
   private:
     uint32_t otmpStages_ = UB_OTMP_BUF_STAGES;
     float vDequantScale_ = 1.0f;
+    bool hasLseScratch_ = false;
     AscendC::LocalTensor<ElementOTmp> loUbTensor[UB_OTMP_BUF_STAGES];
     AscendC::LocalTensor<SMDtype> dmUbTensor16;
     AscendC::LocalTensor<SMDtype> glUbTensor16;
@@ -844,6 +1066,27 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     AscendC::LocalTensor<float> glUbTensor32;
     AscendC::LocalTensor<float> lmUbTensor32;
     AscendC::LocalTensor<float> gmUbTensor32;
+    AscendC::LocalTensor<float> lseOutUbTensor32;
+    // Per-task statistics slots as byte offsets from the UB base tensors.
+    uint32_t lmSlotByteOff_[fa950_plan::STATS_TASK_STAGES];
+    uint32_t gmSlotByteOff_[fa950_plan::STATS_TASK_STAGES];
+    uint32_t glSlotByteOff_[fa950_plan::STATS_TASK_STAGES];
+    uint32_t lmByteOff_ = 0U;
+    uint32_t gmByteOff_ = 0U;
+    uint32_t glByteOff_ = 0U;
+
+    __aicore__ inline uint64_t LmAddr()
+    {
+        return lmUbTensor32.GetPhyAddr() + lmByteOff_;
+    }
+    __aicore__ inline uint64_t GmAddr()
+    {
+        return gmUbTensor32.GetPhyAddr() + gmByteOff_;
+    }
+    __aicore__ inline uint64_t GlAddr()
+    {
+        return glUbTensor32.GetPhyAddr() + glByteOff_;
+    }
     AscendC::LocalTensor<ElementO> goUbTensor16;
     AscendC::LocalTensor<ElementOTmp> goUbTensor32;
 

@@ -58,6 +58,112 @@ def test_paged_swa_inferred_kv_length_ignores_unused_capacity(layout, num_pages)
     torch.testing.assert_close(lse.reshape(512), expected_lse, rtol=0, atol=1e-6)
 
 
+def _assert_950_flashdecode_metadata(tiling):
+    # Ascend950 FAInferStaticTilingData uint32 fields: FD flag, combine tasks, partial tasks.
+    tiling_words = tiling.cpu().view(torch.int32)
+    assert tiling_words[591].item() == 1
+    assert tiling_words[597].item() > tiling_words[596].item() > 0
+
+
+@pytest.mark.golden_api("flash_attn_func")
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only D512 dense FlashDecode")
+@pytest.mark.parametrize(
+    "dtype, q_shape, kv_shape",
+    [
+        (torch.float16, (2, 2, 16, 512), (2, 4097, 4, 512)),
+        (torch.bfloat16, (1, 1, 16, 512), (1, 4096, 1, 512)),
+    ],
+)
+def test_950_d512_dense_auto_flashdecode(dtype, q_shape, kv_shape):
+    query = make_random_tensor(q_shape, dtype, device="npu")
+    key = make_random_tensor(kv_shape, dtype, device="npu")
+    value = make_random_tensor(kv_shape, dtype, device="npu")
+    scale = q_shape[-1] ** -0.5
+    out, lse = flash_attn_func(
+        query,
+        key,
+        value,
+        num_splits=0,
+        softmax_scale=scale,
+        return_lse=True,
+    )
+    # The fixed-length interface leaves tiling to the C++ host tiler. This
+    # shape is still an auto-FlashDecode candidate, so the standalone metadata
+    # API must select the FlashDecode plan for the same inputs.
+    metadata = get_scheduler_metadata(
+        max_seqlen_q=q_shape[1],
+        max_seqlen_k=kv_shape[1],
+        nheads=q_shape[2],
+        nheads_kv=kv_shape[2],
+        headdim=q_shape[-1],
+        num_splits=0,
+        seqused_k=_int32_npu([kv_shape[1]] * q_shape[0]),
+    )
+    _assert_950_flashdecode_metadata(metadata)
+
+    out_ref, lse_ref, out_pt, lse_pt = ref_flash_attention_pair(
+        query.cpu(), key.cpu(), value.cpu(), scale, None, dtype
+    )
+    assert_fa_close(out, out_ref, out_pt, name="D512 dense auto FlashDecode out")
+    assert_fa_close(lse, lse_ref, lse_pt, name="D512 dense auto FlashDecode lse")
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only D512 paged FlashDecode")
+def test_950_d512_paged_auto_flashdecode_varlen():
+    dtype = torch.bfloat16
+    q_offsets, kv_lengths = [0, 2, 3], [4097, 2049]
+    page_size, heads, kv_heads, head_size = 512, 16, 4, 512
+    q = make_random_tensor((q_offsets[-1], heads, head_size), dtype, device="npu")
+    k, v, page_table = _make_paged_cache(2, max(kv_lengths), kv_heads, head_size, page_size, dtype)
+    scale = head_size**-0.5
+    kwargs = dict(
+        cu_seqlens_q=_int32_npu(q_offsets),
+        max_seqlen_q=2,
+        max_seqlen_k=max(kv_lengths),
+        seqused_k=_int32_npu(kv_lengths),
+        page_table=page_table,
+        num_splits=0,
+        softmax_scale=scale,
+        return_lse=True,
+    )
+    out, lse, *_ = flash_attn_varlen_func(q, k, v, **kwargs)
+    metadata = get_scheduler_metadata(
+        max_seqlen_q=kwargs["max_seqlen_q"],
+        max_seqlen_k=kwargs["max_seqlen_k"],
+        nheads=heads,
+        nheads_kv=kv_heads,
+        headdim=head_size,
+        num_splits=0,
+        cu_seqlens_q=kwargs["cu_seqlens_q"],
+        seqused_k=kwargs["seqused_k"],
+    )
+    _assert_950_flashdecode_metadata(metadata)
+    explicit_out, explicit_lse, *_ = flash_attn_varlen_func(
+        q, k, v, scheduler_metadata=metadata, **kwargs
+    )
+    torch.testing.assert_close(out, explicit_out, rtol=0, atol=0)
+    torch.testing.assert_close(lse, explicit_lse, rtol=0, atol=0)
+    keys, values = gather_paged_kv_batch(
+        k.cpu(), v.cpu(), page_table.cpu(), max(kv_lengths), page_size
+    )
+    for batch, kv_len in enumerate(kv_lengths):
+        start, end = q_offsets[batch : batch + 2]
+        _assert_tnd_matches_ref(
+            out[start:end],
+            lse[:, start:end],
+            q[start:end],
+            (keys[batch : batch + 1, :kv_len], values[batch : batch + 1, :kv_len]),
+            q_offsets=[0, end - start],
+            batch_size=1,
+            num_heads=heads,
+            head_size=head_size,
+            scale=scale,
+            data_type=dtype,
+            is_causal=False,
+        )
+
+
 def test_950_scheduler_metadata_matches_signature():
     if "Ascend950" not in _device_name:
         pytest.skip("Ascend950-only API signature")
@@ -87,6 +193,76 @@ def test_950_scheduler_metadata_matches_signature():
         "_arch",
         "qkv_dtype",
     ]
+
+
+@pytest.mark.skipif(
+    "Ascend950" not in _device_name, reason="Ascend950-only native metadata contract"
+)
+def test_950_scheduler_metadata_kv_length_contract():
+    import flash_attn_npu_4_950
+
+    args = dict(
+        max_seqlen_q=2, max_seqlen_k=4096, nheads=16, nheads_kv=4, headdim=512, num_splits=0
+    )
+    lengths = _int32_npu([4096, 4096])
+    prefix = _int32_npu([0, 4096, 8192])
+    expected = get_scheduler_metadata(**args, seqused_k=lengths)
+    assert torch.equal(expected, get_scheduler_metadata(**args, cu_seqlens_k=prefix))
+
+    def native_metadata(cache_seqlens=None, **kwargs):
+        return flash_attn_npu_4_950.get_scheduler_metadata(
+            2,
+            2,
+            4096,
+            16,
+            4,
+            512,
+            512,
+            cache_seqlens,
+            None,
+            False,
+            -1,
+            -1,
+            0,
+            None,
+            0,
+            None,
+            0,
+            **kwargs,
+        )
+
+    strided_lengths = _int32_npu([4096, 0, 4096, 0])[::2]
+    strided_prefix = _int32_npu([0, 0, 4096, 0, 8192])[::2]
+    assert torch.equal(expected, native_metadata(lengths))
+    assert torch.equal(expected, native_metadata(strided_lengths))
+    assert torch.equal(expected, native_metadata(cu_seqlens_k=prefix))
+    assert torch.equal(expected, native_metadata(cu_seqlens_k=strided_prefix))
+    short_prefix = _int32_npu([0, 16, 32])
+    assert not torch.equal(expected, native_metadata(cu_seqlens_k=short_prefix))
+    assert torch.equal(expected, native_metadata(lengths, cu_seqlens_k=short_prefix))
+    assert torch.equal(
+        expected, get_scheduler_metadata(**args, seqused_k=lengths, cu_seqlens_k=short_prefix)
+    )
+    with pytest.raises(RuntimeError, match=r"cache_seqlens must be int32 \[batch\]"):
+        native_metadata(prefix)
+    with pytest.raises(RuntimeError, match=r"cu_seqlens_k must be int32 \[batch \+ 1\]"):
+        native_metadata(cu_seqlens_k=lengths)
+    with pytest.raises(RuntimeError, match="cache_seqlens or cu_seqlens_k is required"):
+        native_metadata()
+
+    cu_q = _int32_npu([0, 2, 4])
+    q = torch.zeros((4, 2, 64), dtype=torch.bfloat16, device="npu")
+    with pytest.raises(RuntimeError, match="seqused_k must contain one KV length per batch"):
+        flash_attn_varlen_func(
+            q,
+            q,
+            q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_q,
+            seqused_k=cu_q,
+            max_seqlen_q=2,
+            max_seqlen_k=2,
+        )
 
 
 @pytest.mark.parametrize("page_size", [128, 256, 512, 1024])
@@ -702,21 +878,43 @@ def test_flashdecode_is_independent_of_kv_storage_and_q_layout(metadata_path):
 
 @pytest.fixture
 def metadata_spy(monkeypatch):
-    """Spy on get_scheduler_metadata to prove the training interfaces route
-    through the AICPU scheduler-metadata path internally (official flash-attn
-    only exposes scheduler_metadata on flash_attn_with_kvcache)."""
+    """Record scheduler-metadata construction for the dense and varlen paths."""
+    calls = []
     if "Ascend950" in _device_name:
         from flash_attn_npu_4 import flash_attn_npu_interface_950 as interface
-    else:
-        from flash_attn_npu_4 import flash_attn_npu_interface as interface
-    calls = []
-    original = interface.get_scheduler_metadata
+
+        # Ascend910 builds dense-path metadata on the host; Ascend950 leaves
+        # the fixed-length path to the C++ host tiler.
+        original_get = interface.get_scheduler_metadata
+
+        def _get_spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return original_get(*args, **kwargs)
+
+        monkeypatch.setattr(interface, "get_scheduler_metadata", _get_spy)
+
+        # The variable-length path still asks the kernel to build metadata.
+        target, name = interface.flash_attn_npu_4_950, "fwd"
+        original_fwd = getattr(target, name)
+
+        def _fwd_spy(*args, **kwargs):
+            if kwargs.get("build_scheduler_metadata"):
+                calls.append((args, kwargs))
+            return original_fwd(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, _fwd_spy)
+        return calls
+
+    from flash_attn_npu_4 import flash_attn_npu_interface as interface
+
+    target, name = interface, "get_scheduler_metadata"
+    original = getattr(target, name)
 
     def _spy(*args, **kwargs):
         calls.append((args, kwargs))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(interface, "get_scheduler_metadata", _spy)
+    monkeypatch.setattr(target, name, _spy)
     return calls
 
 
@@ -755,7 +953,8 @@ def test_flash_attn_func_metadata_bsnd(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 1
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -827,7 +1026,35 @@ def test_flash_attn_varlen_func_metadata_tnd(
         window_size=WINDOW_SIZE,
         num_splits=1,
     )
-    assert len(metadata_spy) == 1
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
+
+    # Explicitly enabling metadata adds one request on either device.
+    output_meta = flash_attn_varlen_func(
+        query,
+        key,
+        value,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=q_seqlen,
+        max_seqlen_k=kv_seqlen,
+        softmax_scale=scale,
+        causal=is_causal,
+        window_size=WINDOW_SIZE,
+        num_splits=1,
+        disable_scheduler_metadata=False,
+    )
+    assert len(metadata_spy) == expected_default_calls + 1
+    # Unused Q/KV tails are undefined in both paths; compare only used prefixes.
+    for batch_idx in range(batch_size):
+        q_start = q_offsets[batch_idx]
+        used_q = used_q_lengths[batch_idx]
+        torch.testing.assert_close(
+            output_meta[q_start : q_start + used_q], output_npu[q_start : q_start + used_q]
+        )
 
     if add_unused_qkv:
         output_eager = flash_attn_varlen_func(
@@ -846,7 +1073,7 @@ def test_flash_attn_varlen_func_metadata_tnd(
             num_splits=1,
             disable_scheduler_metadata=True,
         )
-        assert len(metadata_spy) == 1
+        assert len(metadata_spy) == expected_default_calls + 1
 
     # Physical offsets come from allocated lengths; compare only used prefixes.
     for batch_idx in range(batch_size):
@@ -1152,7 +1379,8 @@ def test_flash_attn_func_metadata_swa(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 1
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1212,7 +1440,8 @@ def test_flash_attn_func_metadata_softcap_scale(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == 1
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1274,7 +1503,9 @@ def test_flash_attn_varlen_func_metadata_swa(
         window_size=window_size,
         num_splits=1,
     )
-    assert len(metadata_spy) == 1
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1499,3 +1730,32 @@ def test_flash_attn_kvcache_metadata_paged_short_kv_window(
     assert_fa_close(out_meta, golden_out_ref, golden_out_pt, softcap=softcap, name="meta_out")
     assert_fa_close(lse_host, golden_lse_ref, golden_lse_pt, softcap=softcap, name="host_lse")
     assert_fa_close(lse_meta, golden_lse_ref, golden_lse_pt, softcap=softcap, name="meta_lse")
+
+
+def test_950_flashdecode_with_empty_batches_matches_active_sequence():
+    if "Ascend950" not in _device_name:
+        pytest.skip("Ascend950 FlashDecode task scheduling")
+
+    torch.manual_seed(17)
+    heads, dim, q_len, k_len = 4, 128, 3, 2048
+    q, k, v = [
+        (torch.randn(length, heads, dim) * 0.4).to(dtype=torch.bfloat16, device="npu")
+        for length in (q_len, k_len, k_len)
+    ]
+    # The third sequence is active. Normal forward can group its four KV
+    # heads, whereas the split-KV combiner owns one base task per head.
+    cu_q = torch.tensor([0] * 3 + [q_len] * 62, dtype=torch.int32, device="npu")
+    used_k = torch.tensor([0, 0, k_len] + [0] * 61, dtype=torch.int32, device="npu")
+    page = torch.arange(k_len // 128, dtype=torch.int32, device="npu").repeat(64, 1)
+    k = k.reshape(-1, 128, heads, dim)
+    v = v.reshape_as(k)
+    args = dict(max_seqlen_q=q_len, max_seqlen_k=k_len, num_splits=2, return_lse=True)
+    actual_o, actual_lse, *_ = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=cu_q, seqused_k=used_k, page_table=page, **args
+    )
+    single_q = torch.tensor([0, q_len], dtype=torch.int32, device="npu")
+    expected_o, expected_lse, *_ = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=single_q, seqused_k=used_k[2:3], page_table=page[2:3], **args
+    )
+    torch.testing.assert_close(actual_o, expected_o, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-5, atol=1e-5)

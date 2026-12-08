@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026, Minghua Shen.
+
 #
 # CI 容器入口 (两阶段):
 #
@@ -32,6 +34,7 @@
 #   CI_CONTAINER_DEVICE      (默认 0)       容器内逻辑设备号
 #   CI_DOCKER_PRIVILEGED     (默认 true)    是否带 --privileged
 #   CI_DOCKER_IMAGE          (默认 fa-npu-ci:910b-cann9.1-torch2.9)
+#   CI_DOCKER_CPUS           可选, 限制每个容器的 CPU 数
 #   CI_SKIP_BUILD            (默认 false)   true=跳过阶段1 (已有 build/ 产物)
 #   CI_CONTAINER_SCOPE       当前 CI job 的唯一容器归属标识
 #   FLASH_ATTN_BUILD_NPU     (默认 auto) 按 torch_npu 设备名选择 910/950; all=双架构
@@ -90,6 +93,14 @@ CI_BENCHMARK_FA_VERSION="${CI_BENCHMARK_FA_VERSION:-all}"
 CI_BENCHMARK_LAYOUT="${CI_BENCHMARK_LAYOUT:-all}"
 CI_BENCHMARK_MODE="${CI_BENCHMARK_MODE:-all}"
 CI_BENCHMARK_CAUSAL="${CI_BENCHMARK_CAUSAL:-both}"
+# 用于检测 Benchmark 参数与任务类型是否匹配。
+# 正常 correctness Test 不传 CI_BENCHMARK_FA_VERSION。
+if [ "${CI_BENCHMARK_FA_VERSION_EXPLICIT:-false}" = "true" ] &&
+   [ "$CI_TASK" != "benchmark" ]; then
+  printf '[CI][ERROR] Benchmark requested but CI_TASK=%s\n' \
+    "$CI_TASK" >&2
+  exit 1
+fi
 CI_BENCHMARK_COMMIT_SHA="${CI_BENCHMARK_COMMIT_SHA:-unknown}"
 
 CI_RUN_EXAMPLE_ST="${CI_RUN_EXAMPLE_ST:-true}"
@@ -103,6 +114,10 @@ fi
 CI_DOCKER_PRIVILEGED="${CI_DOCKER_PRIVILEGED:-true}"
 CI_DOCKER_IMAGE="${CI_DOCKER_IMAGE:-fa-npu-ci:910b-cann9.1-torch2.9}"
 CI_SKIP_BUILD="${CI_SKIP_BUILD:-false}"
+docker_cpu_args=()
+if [ -n "${CI_DOCKER_CPUS:-}" ]; then
+  docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")
+fi
 
 CI_CONTAINER_SCOPE="${CI_CONTAINER_SCOPE:-local-$(id -u)-$$}"
 CI_LOG_SCOPE="${CI_CONTAINER_SCOPE//[^A-Za-z0-9_.-]/_}"
@@ -305,6 +320,7 @@ run_build_phase() {
 
 
   docker run --rm \
+    "${docker_cpu_args[@]}" \
     --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
     "${privileged_args[@]}" \
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
@@ -386,6 +402,7 @@ run_docker_task() {
       ;;
 
   esac
+  log "task routing: CI_TASK=$CI_TASK -> $entry_script"
 
 
   # 提前检查脚本是否存在
@@ -450,6 +467,7 @@ container=$GOLDEN_CACHE_DIR"
 
   fi
   docker run --rm \
+    "${docker_cpu_args[@]}" \
     --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
     "${privileged_args[@]}" \
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
@@ -469,6 +487,7 @@ container=$GOLDEN_CACHE_DIR"
     -e CI_BENCHMARK_LAYOUT="$CI_BENCHMARK_LAYOUT" \
     -e CI_BENCHMARK_MODE="$CI_BENCHMARK_MODE" \
     -e CI_BENCHMARK_CAUSAL="$CI_BENCHMARK_CAUSAL" \
+    -e CI_BENCHMARK_L2_FLUSH="${CI_BENCHMARK_L2_FLUSH:-true}"\
     \
     -e CI_MODE="$CI_MODE" \
     -e CI_RUN_EXAMPLE_ST="$CI_RUN_EXAMPLE_ST" \
@@ -634,8 +653,11 @@ task=$CI_TASK"
 
     log \
       "benchmark config: \
-fa_version=$CI_BENCHMARK_FA_VERSION \
-layout=$CI_BENCHMARK_LAYOUT"
+    fa_version=$CI_BENCHMARK_FA_VERSION \
+    layout=$CI_BENCHMARK_LAYOUT \
+    mode=$CI_BENCHMARK_MODE \
+    causal=$CI_BENCHMARK_CAUSAL \
+    l2_flush=${CI_BENCHMARK_L2_FLUSH:-true}"
 
   else
 

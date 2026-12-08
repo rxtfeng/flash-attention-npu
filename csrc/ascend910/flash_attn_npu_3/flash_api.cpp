@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Minghua Shen.
+
 #include <torch/extension.h>
 #include "../attention_window.h"
 
@@ -21,7 +23,11 @@
 // Catlass namespace / CATLASS_DEVICE. Both were formerly pulled in transitively
 // by mha_fwd_kvcache.cpp / fag_kernel.cpp, now compiled separately, so include
 // them explicitly here, before kernel_common.hpp / fag_tiling.cpp.
+// Host build: kernel_operator.h is ASC-frontend-only; this extension's host_compat.hpp
+// (force-included) provides GM_ADDR and friends instead.
+#if defined(__CCE__)
 #include "kernel_operator.h"
+#endif
 #include "catlass/catlass.hpp"
 #include "kernel_common.hpp"
 #include "tiling/platform/platform_ascendc.h"
@@ -43,26 +49,23 @@ using fa_window::NormalizeAttentionWindow;
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
-// cu_seqlens[-1] is the last token the offsets address. Packed T may be longer
-// (unused tail) but must not be shorter, or the kernel reads past the tensor.
-// Returns false during NPU graph capture when cu lives on device: .item() is a
-// D2H sync (LocalScalarDense) and is forbidden inside capture. Warmup already
-// validated the same packed-T invariant.
-bool PackedCuLast(const at::Tensor& cu, int32_t& last)
-{
-    TORCH_CHECK(cu.numel() > 0, "cu_seqlens must be non-empty");
-    if (cu.is_cpu()) {
-        last = cu.data_ptr<int32_t>()[cu.numel() - 1];
-        return true;
-    }
-    if (c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
-        return false;
-    }
-    last = cu.index({-1}).item<int32_t>();
-    return true;
-}
+// The AICPU metadata kernel is launched from aicpu_launch.cpp (ASC TU);
+// flash_api.cpp is a host TU and must not use ASC launch syntax.
+#include "aicpu_launch.hpp"
 
-extern __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void* args);
+// Host-side implementation of the torch-free OpCommand bridge declared in
+// the kernel-side dispatch headers; the v3 backward dispatch TUs (ASC) call
+// it.
+namespace fa_bridge {
+// Host-side mirror of the ASC-side pin: both toolchains compile against the
+// same libstdc++, so the std::function the ASC TUs build must have the same
+// size on the host side; a divergence fails the build instead of the callback.
+static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function ABI");
+void run_op_api_v2(const char* op_name, const std::function<int()>& func)
+{
+    at_npu::native::OpCommand::RunOpApiV2(op_name, func);
+}
+} // namespace fa_bridge
 
 #define ACL_CHECK(expr) TORCH_CHECK((expr) == ACL_SUCCESS, #expr " failed")
 
@@ -98,6 +101,13 @@ static FwdMaskDerivation DeriveFwdMask(bool causal, int64_t window_left, int64_t
     return derived;
 }
 
+static bool IsMlaDecodeGemvShape(bool hasQv, int64_t numHeads, int64_t numHeadsK, int64_t headSizeOg, int64_t headSizeV,
+                                 bool pagedKv, bool isLocal, bool isCausal, int64_t seqlenQ)
+{
+    return hasQv && (numHeads <= 32) && (numHeadsK == 1) && (headSizeV == 512) && (headSizeOg + headSizeV == 576) &&
+           !pagedKv && !isLocal && !isCausal && (seqlenQ == 1);
+}
+
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& seqlensK,
                                            const std::optional<at::Tensor>& seqlensQ)
 {
@@ -106,37 +116,21 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     args.metaOutAddr = reinterpret_cast<uint64_t>(meta.data_ptr());
 
     c10_npu::NPUStream currentStream = c10_npu::getCurrentNPUStream();
-    c10_npu::NPUStream aicpuStream = c10_npu::getNPUStreamFromPool();
     aclrtStream curHandle = currentStream.stream(false);
-    aclrtStream aicpuHandle = aicpuStream.stream(false);
 
-    struct MetadataEvents {
-        aclrtEvent inputReady = nullptr;
-        aclrtEvent metadataDone = nullptr;
-    };
-    static thread_local std::unordered_map<c10::DeviceIndex, MetadataEvents> eventsByDevice;
-    MetadataEvents& events = eventsByDevice[currentStream.device_index()];
-    if (events.inputReady == nullptr) {
-        ACL_CHECK(aclrtCreateEvent(&events.inputReady));
-        ACL_CHECK(aclrtCreateEvent(&events.metadataDone));
-    }
-
+    // Submit on the caller's stream so metadata is ordered relative to inputs and
+    // same-stream consumers. Cross-stream consumers require an explicit dependency.
     FAMetadataArgs metaArgs = args;
-    auto metadata_task = [curHandle, aicpuHandle, inputReady = events.inputReady, metadataDone = events.metadataDone,
-                          metaArgs]() mutable -> int {
-        ACL_CHECK(aclrtRecordEvent(inputReady, curHandle));
-        ACL_CHECK(aclrtStreamWaitEvent(aicpuHandle, inputReady));
-        ComputeFAMetadataV3<<<1, nullptr, aicpuHandle>>>(&metaArgs, sizeof(metaArgs));
-        ACL_CHECK(aclrtRecordEvent(metadataDone, aicpuHandle));
-        ACL_CHECK(aclrtStreamWaitEvent(curHandle, metadataDone));
+    auto metadata_task = [curHandle, metaArgs]() mutable -> int {
+        fa_aicpu::fa_metadata_v3_launch(&metaArgs, sizeof(metaArgs), curHandle);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
 
-    c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), aicpuStream);
-    c10_npu::NPUCachingAllocator::recordStream(seqlensK.storage().data_ptr(), aicpuStream);
+    c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), currentStream);
+    c10_npu::NPUCachingAllocator::recordStream(seqlensK.storage().data_ptr(), currentStream);
     if (seqlensQ.has_value()) {
-        c10_npu::NPUCachingAllocator::recordStream(seqlensQ->storage().data_ptr(), aicpuStream);
+        c10_npu::NPUCachingAllocator::recordStream(seqlensQ->storage().data_ptr(), currentStream);
     }
     return meta;
 }
@@ -185,7 +179,6 @@ std::vector<at::Tensor> mha_fwd(
         TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "BNSD layout requires 4-dimensional q/k/v");
         TORCH_CHECK(!page_table_.has_value(), "BNSD layout does not support paged KV cache");
         TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value(), "BNSD layout does not support append-KV");
-        TORCH_CHECK(!q_v_.has_value(), "BNSD layout does not support a separate q_v tensor");
     }
 
     if (cu_seqlens_q_.has_value()) {
@@ -213,7 +206,6 @@ std::vector<at::Tensor> mha_fwd(
     at::Tensor rotary_cos, rotary_sin, cache_batch_idx;
 
     at::Tensor cu_seqlens_q, cu_seqlens_k;
-    at::Tensor out_accum, softmax_lse_accum;
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(q.size(-1))));
 
     const bool paged_KV = page_table_.has_value();
@@ -232,11 +224,6 @@ std::vector<at::Tensor> mha_fwd(
         CHECK_CONTIGUOUS(cu_seqlens_q);
         TORCH_CHECK(cu_seqlens_q.dtype() == torch::kInt32, "cu_seqlens_q must have dtype int32");
         TORCH_CHECK(max_seqlen_q_.has_value(), "max_seqlen_q must be provided if cu_seqlens_q is provided");
-        int32_t cuQLast = 0;
-        if (PackedCuLast(cu_seqlens_q, cuQLast)) {
-            TORCH_CHECK(q.size(0) >= cuQLast, "q has ", q.size(0), " tokens but cu_seqlens_q[-1] is ", cuQLast,
-                        "; packed T must be at least cu_seqlens_q[-1]");
-        }
     }
 
     if (is_varlen_kv) {
@@ -244,11 +231,6 @@ std::vector<at::Tensor> mha_fwd(
         CHECK_CONTIGUOUS(cu_seqlens_k);
         TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype int32");
         TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then paged table is not supported");
-        int32_t cuKLast = 0;
-        if (PackedCuLast(cu_seqlens_k, cuKLast)) {
-            TORCH_CHECK(k.size(0) >= cuKLast && v.size(0) >= cuKLast, "k/v have ", k.size(0), "/", v.size(0),
-                        " tokens but cu_seqlens_k[-1] is ", cuKLast, "; packed T must be at least cu_seqlens_k[-1]");
-        }
     }
 
     TORCH_CHECK(!seqused_q_.has_value() || is_varlen_q, "seqused_q forward requires TND (varlen-q) layout");
@@ -357,14 +339,40 @@ std::vector<at::Tensor> mha_fwd(
     // D=512 follows the same layout/KV routing matrix as the original path:
     // varlen-Q selects TND and BSND otherwise; paged K/V and dense/varlen K/V
     // are selected independently by page_table/cu_seqlens_k.
+    // MLA: v head dim differs from q/k; prefill q/k=(..,192) v=(..,128);
+    // absorbed decode q=(..,64) q_v=(..,512) k=(..,64) v=(..,512); else equal.
+    const bool has_q_v = q_v_.has_value();
+    int head_size_v = head_size_og;
+    if (has_q_v) {
+        const at::Tensor& q_v = q_v_.value();
+        TORCH_CHECK(q_v.dtype() == q_dtype, "q_v must have the same dtype as q");
+        TORCH_CHECK(q_v.is_contiguous(), "Input tensor q_v must be contiguous because FA3 uses packed Qv strides");
+        TORCH_CHECK(q_v.size(-1) == v.size(-1),
+                    "q_v and v must share the same last (latent) dimension; got q_v=", q_v.size(-1),
+                    " and v=", v.size(-1));
+        head_size_v = static_cast<int>(q_v.size(-1));
+    } else {
+        head_size_v = static_cast<int>(v.size(-1));
+    }
+    // MLA is selected from the shape signature: an explicit q_v tensor, or a
+    // value head dim that differs from the query/key head dim.
+    const bool is_mla = has_q_v || (head_size_og != head_size_v);
+    if (is_mla) {
+        TORCH_CHECK(!appendKV, "MLA forward does not support append-KV (k_new/v_new)");
+        TORCH_CHECK(!has_q_v || head_size_og <= 256, "MLA absorbed decode requires a query head dim <= 256");
+    }
     if (head_size_og > 256) {
         TORCH_CHECK(head_size_og == 512, "FlashAttention only supports head dimension at most 256, or exactly 512");
     } else {
         TORCH_CHECK(head_size_og >= 1 && head_size_og <= 256,
                     "FlashAttention only supports head dimension in [1, 256]");
     }
+    if (is_mla) {
+        TORCH_CHECK(head_size_v >= 1 && head_size_v <= 512, "MLA value head dimension must be in [1, 512]; got ",
+                    head_size_v);
+    }
     TORCH_CHECK(k.size(-1) == head_size_og, "query and key must have the same head dimension");
-    TORCH_CHECK(v.size(-1) == head_size_og, "query and value must have the same head dimension");
+    TORCH_CHECK(is_mla || v.size(-1) == head_size_og, "query and value must have the same head dimension");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     if (out_.has_value()) {
@@ -374,7 +382,11 @@ std::vector<at::Tensor> mha_fwd(
     } else if (is_bnsd) {
         // BNSD (B,H,S,D) input: the kernel reads BNSD but writes contiguous BSND, so
         // allocate the output as (B, S, H, dv) instead of empty_like(q) == (B,H,S,D).
-        out = torch::empty({batch_size, seqlen_q, num_heads, head_size_og}, q.options());
+        out = torch::empty({batch_size, seqlen_q, num_heads, static_cast<int64_t>(head_size_v)}, q.options());
+    } else if (is_mla) {
+        auto out_sizes = q.sizes().vec();
+        out_sizes.back() = head_size_v;
+        out = torch::empty(out_sizes, q.options());
     } else {
         out = torch::empty_like(q);
     }
@@ -433,6 +445,7 @@ std::vector<at::Tensor> mha_fwd(
     uint8_t* tilingDevice = nullptr;
     uint8_t* maskDevice = nullptr;
     bool flashDecodeFlag = false;
+    bool mlaDecodeGemv = false;
     bool is_local = false;
     bool has_softcap = (softcap > 0.0f);
 
@@ -447,10 +460,12 @@ std::vector<at::Tensor> mha_fwd(
     // scheduler independent of empty-tensor data pointers.
     if (is_varlen_q && sizes[0] == 0) {
         TORCH_CHECK(!appendKV, "TND total_q=0 does not support append-KV cache updates");
-        return {out, softmaxlse, out_accum, softmax_lse_accum};
+        return {out, softmaxlse};
     }
 
-    if (scheduler_metadata_.has_value()) {
+    const bool gemvShapeEarly = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
+                                                     paged_KV, is_local, is_causal, seqlen_q);
+    if (scheduler_metadata_.has_value() && !gemvShapeEarly) {
         auto schedMd = scheduler_metadata_.value();
         TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
         TORCH_CHECK(schedMd.is_contiguous(), "scheduler_metadata must be contiguous");
@@ -495,7 +510,7 @@ std::vector<at::Tensor> mha_fwd(
             const int64_t rowBlocksUpper =
                 (coreNum == 0 || kvGroups == 0) ? 0 : std::min(2 * coreNum, kvGroups + coreNum - 1);
             const int64_t partialRowsUpper = fa_split::Q_TILE_CEIL * rowBlocksUpper;
-            wsSplit = partialRowsUpper * (static_cast<int64_t>(head_size_og) + 1) * sizeof(float);
+            wsSplit = partialRowsUpper * (static_cast<int64_t>(head_size_v) + 1) * sizeof(float);
         }
         workspace_tensor = at::empty({wsBase + wsSplit}, at::device(at::kPrivateUse1).dtype(at::kByte));
         launchBlockDim = blockDim;
@@ -527,7 +542,7 @@ std::vector<at::Tensor> mha_fwd(
         tiling_cpu_ptr->set_numHeads(static_cast<uint32_t>(num_heads));
         tiling_cpu_ptr->set_kvHeads(static_cast<uint32_t>(num_heads_k));
         tiling_cpu_ptr->set_embeddingSize(static_cast<uint32_t>(head_size_og));
-        tiling_cpu_ptr->set_embeddingSizeV(static_cast<uint32_t>(head_size_og));
+        tiling_cpu_ptr->set_embeddingSizeV(static_cast<uint32_t>(head_size_v));
         tiling_cpu_ptr->set_numBlocks(static_cast<uint32_t>(num_blocks));
         tiling_cpu_ptr->set_blockSize(static_cast<uint32_t>(page_block_size));
         tiling_cpu_ptr->set_maxNumBlocksPerBatch(static_cast<uint32_t>(max_num_blocks_per_seq));
@@ -558,6 +573,22 @@ std::vector<at::Tensor> mha_fwd(
 
         uint32_t totalTaskNum = 0;
         uint32_t groupSize = num_heads / num_heads_k;
+        // fuseTask: grouped head tiles (a task may span KV groups, and an MHA tail
+        // can pack several heads) need one geometry per batch. The fixed-layout
+        // path has a single Q length, so it is computed once here and handed to the
+        // kernel through the tiling. TND (cu_seqlens_q / seqused_q) has per-batch Q
+        // lengths: nothing is published and the kernel derives the shape of each
+        // batch with the varlen variant of MakeTaskShape (same rule V2 uses).
+        const bool fusedTask = !paged_KV && !appendKV;
+        const bool perBatchShape = fusedTask && is_varlen_q;
+        fa_fused::TaskShape fusedShape{};
+        if (fusedTask && !perBatchShape) {
+            fusedShape = fa_fused::MakeTaskShape(seqlen_q, num_heads, num_heads_k, batch_size, blockDim, true);
+            tiling_cpu_ptr->set_fusedShape(fusedShape.normQBlocks, fusedShape.normHeadTile, fusedShape.normHeadBlocks,
+                                           fusedShape.normTasks, fusedShape.tailRows, fusedShape.tailHeadTile,
+                                           fusedShape.tailHeadBlocks, fusedShape.totalTasks);
+        }
+        tiling_cpu_ptr->set_fusedTask(fusedTask ? 1U : 0U);
         for (int32_t batchIdx = 0; batchIdx < batch_size; batchIdx++) {
             uint64_t qSeqlen = seqlen_q;
             if (seqlens_q_cpu != nullptr) {
@@ -570,6 +601,12 @@ std::vector<at::Tensor> mha_fwd(
             uint64_t curQSBlockTile = fa_split::GetQSBlockTile(kvSeqlen);
             uint64_t curQSBlockNum = (qSeqlen + curQSBlockTile - 1) / curQSBlockTile;
             uint64_t curTaskNum = curQNBlockNum * curQSBlockNum;
+            if (fusedTask) {
+                curTaskNum = perBatchShape
+                                 ? fa_fused::MakeTaskShape(qSeqlen, num_heads, num_heads_k, batch_size, blockDim, false)
+                                       .totalTasks
+                                 : fusedShape.totalTasks;
+            }
             if (batchIdx == 0) {
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
             }
@@ -594,11 +631,20 @@ std::vector<at::Tensor> mha_fwd(
         const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * blockDim) &&
                                (maxKVSeqlenCalc >= static_cast<int64_t>(blockDim) * 512);
         const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * blockDim) && (maxKVSeqlenCalc >= 1024);
-        TORCH_CHECK(num_splits <= 1 || (paged_KV && is_varlen_q),
+        // Absorbed-MLA decode kernel (128-token KV tiles), chosen by shape.
+        const bool mlaDecodeGemvShape = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
+                                                             paged_KV, is_local, is_causal, seqlen_q);
+        mlaDecodeGemv = mlaDecodeGemvShape;
+        TORCH_CHECK(num_splits <= 1 || (paged_KV && is_varlen_q) || mlaDecodeGemv,
                     "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout");
-        flashDecodeFlag = paged_KV && is_varlen_q && !is_local && (maxQSeqlenCalc * groupSize <= 128) &&
-                          (maxQSeqlenCalc <= 16) && (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) &&
-                          (isLongSeq || isShortSeq);
+        flashDecodeFlag =
+            (paged_KV && is_varlen_q && !is_local && (maxQSeqlenCalc * groupSize <= 128) && (maxQSeqlenCalc <= 16) &&
+             (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) && (isLongSeq || isShortSeq));
+        if (mlaDecodeGemv) {
+            // The dedicated kernel has its own KV split; generic FD geometry
+            // does not apply.
+            flashDecodeFlag = false;
+        }
         tiling_cpu_ptr->set_flashDecodeFlag(flashDecodeFlag ? 1U : 0U);
         tiling_cpu_ptr->set_numSplits(num_splits > 0 ? static_cast<uint32_t>(num_splits) : 1U);
 
@@ -607,13 +653,18 @@ std::vector<at::Tensor> mha_fwd(
         splitCtx.num_heads = num_heads;
         splitCtx.num_heads_k = num_heads_k;
         splitCtx.seqlen_q = seqlen_q;
-        splitCtx.head_size_v = head_size_og;
+        splitCtx.head_size_v = head_size_v;
         splitCtx.seqlens_q_cpu = seqlens_q_cpu;
         splitCtx.seqlens_k_cpu = seqlens_k_cpu;
         splitCtx.blockDim = blockDim;
         splitCtx.num_splits = static_cast<int32_t>(num_splits);
         splitCtx.kvNewSeqlen = appendKV ? static_cast<int32_t>(kvNewSeqlen) : 0;
-        if (flashDecodeFlag) {
+        if (mlaDecodeGemv) {
+            // One task per core: a contiguous run of 128-token KV segments.
+            fa_split::splitKvForGemvDecode(tiling_cpu_ptr, splitCtx);
+            auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
+            launchBlockDim = (needCoreNum != 0) ? needCoreNum : 1U;
+        } else if (flashDecodeFlag) {
             fa_split::splitBN2S1GS2(tiling_cpu_ptr, splitCtx);
             auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
             if (needCoreNum != 0) {
@@ -629,20 +680,25 @@ std::vector<at::Tensor> mha_fwd(
         uint64_t UpdateSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
         uint64_t splitLseTotalSize = tiling_cpu_ptr->get_splitLseTotalSize();
         uint64_t splitOTotalSize = tiling_cpu_ptr->get_splitOTotalSize();
+        // The gemv kernel keeps scratch tables at the workspace front; its FD
+        // partials live past them; generic path keeps partials at offset 0.
+        uint64_t partialBase = mlaDecodeGemv ? (mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize) : 0U;
         int64_t workSpaceSize = static_cast<int64_t>(mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize +
                                                      splitLseTotalSize + splitOTotalSize);
 
         workspace_tensor = at::empty({workSpaceSize}, at::device(at::kPrivateUse1).dtype(at::kByte));
         // Empty FD splits (split \cap window == ∅) never write partials; init like FA GPU
         // (Oaccum=0, LSEaccum=-inf) so CombineScale ignores them.
-        if (flashDecodeFlag && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
+        if ((flashDecodeFlag || mlaDecodeGemv) && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
             auto float_opts = workspace_tensor.options().dtype(at::kFloat);
             if (splitLseTotalSize > 0) {
                 TORCH_CHECK(splitLseTotalSize % sizeof(float) == 0,
                             "splitLseTotalSize must be a multiple of sizeof(float)");
                 at::Tensor lse_init = at::full({static_cast<int64_t>(splitLseTotalSize / sizeof(float))},
                                                -std::numeric_limits<float>::infinity(), float_opts);
-                workspace_tensor.narrow(/*dim=*/0, /*start=*/0, static_cast<int64_t>(splitLseTotalSize))
+                workspace_tensor
+                    .narrow(/*dim=*/0, /*start=*/static_cast<int64_t>(partialBase),
+                            static_cast<int64_t>(splitLseTotalSize))
                     .copy_(lse_init.view(at::kByte));
             }
             if (splitOTotalSize > 0) {
@@ -650,7 +706,8 @@ std::vector<at::Tensor> mha_fwd(
                             "splitOTotalSize must be a multiple of sizeof(float)");
                 at::Tensor o_init = at::zeros({static_cast<int64_t>(splitOTotalSize / sizeof(float))}, float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize), static_cast<int64_t>(splitOTotalSize))
+                    .narrow(/*dim=*/0, static_cast<int64_t>(partialBase + splitLseTotalSize),
+                            static_cast<int64_t>(splitOTotalSize))
                     .copy_(o_init.view(at::kByte));
             }
         }
@@ -709,6 +766,7 @@ std::vector<at::Tensor> mha_fwd(
     // template argument is selected from the host `layout` code; dtype and
     // paged/causal are resolved in dispatch; FD is selected on device.
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
+
     FwdLaunchArgs fwd_args;
     fwd_args.launchBlockDim = launchBlockDim;
     fwd_args.aclStream = aclStream;
@@ -724,6 +782,8 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
+    fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(q_v_.value().data_ptr()) : nullptr;
+    fwd_args.mlaDecodeGemv = mlaDecodeGemv;
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
@@ -738,7 +798,7 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tiling = {
         reinterpret_cast<uint64_t>(tilingDevice),
-        has_softcap ? softmax_scale / softcap : softmax_scale,
+        has_softcap ? 2.0f * softmax_scale / softcap : softmax_scale,
         softcap,
         paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U,
         paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,
@@ -763,7 +823,7 @@ std::vector<at::Tensor> mha_fwd(
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
-    return {out, softmaxlse, out_accum, softmax_lse_accum};
+    return {out, softmaxlse};
 }
 
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
@@ -784,6 +844,8 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
         seqlensQDev = seqlens_q_t.data_ptr();
     }
     TORCH_CHECK(cache_seqlens.dtype() == torch::kInt32, "cache_seqlens must have dtype int32");
+    TORCH_CHECK(batch_size > 0 && num_heads_q > 0 && num_heads_kv > 0 && num_heads_q % num_heads_kv == 0,
+                "invalid batch or head dimensions");
     const bool is_varlen_kv = cu_seqlens_k.has_value();
     const uint32_t ps = page_size.has_value() ? static_cast<uint32_t>(page_size.value()) : 128;
     const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
@@ -838,7 +900,7 @@ std::vector<at::Tensor> mha_bwd(
     std::optional<at::Tensor> seqused_k_, // b. If given, only this many elements of each batch element's keys are used.
     std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_, std::optional<double> softmax_scale_,
     bool is_causal, int64_t window_size_left, int64_t window_size_right, double softcap, bool deterministic,
-    int64_t sm_margin, int64_t layout)
+    int64_t sm_margin, int64_t layout, bool original_qk_gt_v)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
@@ -886,22 +948,24 @@ std::vector<at::Tensor> mha_bwd(
     TORCH_CHECK(!seqused_k_.has_value() || is_varlen_q, "seqused_k requires cu_seqlens_q in bwd");
     TORCH_CHECK(sm_margin == 0, "mha_bwd does not support sm_margin yet.");
 
+    const bool use_mla_host_path = q.dim() > 0 && v.dim() > 0 && q.size(-1) > v.size(-1);
     at::Tensor cu_seqlens_q;
     at::Tensor cu_seqlens_k;
+    at::Tensor cu_seqlens_q_cpu_for_tiling;
+    at::Tensor cu_seqlens_k_cpu_for_tiling;
     if (is_varlen_q) {
         cu_seqlens_q = cu_seqlens_q_.value();
-        int32_t cuQLast = 0;
-        if (PackedCuLast(cu_seqlens_q, cuQLast)) {
-            TORCH_CHECK(q.size(0) >= cuQLast, "q has ", q.size(0), " tokens but cu_seqlens_q[-1] is ", cuQLast,
-                        "; packed T must be at least cu_seqlens_q[-1]");
+        if (use_mla_host_path) {
+            cu_seqlens_q_cpu_for_tiling = cu_seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
         }
     }
     if (is_varlen_kv) {
         cu_seqlens_k = cu_seqlens_k_.value();
-        int32_t cuKLast = 0;
-        if (PackedCuLast(cu_seqlens_k, cuKLast)) {
-            TORCH_CHECK(k.size(0) >= cuKLast && v.size(0) >= cuKLast, "k/v have ", k.size(0), "/", v.size(0),
-                        " tokens but cu_seqlens_k[-1] is ", cuKLast, "; packed T must be at least cu_seqlens_k[-1]");
+        if (use_mla_host_path) {
+            // MLA only: reuse this call's snapshot, never cache mutable lengths across calls.
+            cu_seqlens_k_cpu_for_tiling = cu_seqlens_q.defined() && cu_seqlens_q.is_same(cu_seqlens_k)
+                                              ? cu_seqlens_q_cpu_for_tiling
+                                              : cu_seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
         }
     }
 
@@ -935,12 +999,26 @@ std::vector<at::Tensor> mha_bwd(
     uint32_t dout_headdim = static_cast<uint32_t>(dout_sizes[expected_dim - 1]);
     TORCH_CHECK(nheads > 0 && nheads_k > 0, "mha_bwd: number of Q/KV heads must be positive");
     TORCH_CHECK(nheads % nheads_k == 0, "mha_bwd: number of heads in key/value must divide number of heads in query");
-    // NPU FAG bwd currently requires q/k/v/dout headdim to be equal.
-    TORCH_CHECK(q_headdim == k_headdim && q_headdim == v_headdim && q_headdim == dout_headdim,
-                "mha_bwd: q/k/v/dout must share the same headdim (unequal headdim is not supported)");
-    TORCH_CHECK(q_headdim > 0 && q_headdim <= 256, "mha_bwd: headdim must be in (0, 256].");
-    TORCH_CHECK(qsizes == dout_sizes, "mha_bwd: q and dout must have the same shape");
-    TORCH_CHECK(ksizes == vsizes, "mha_bwd: k and v must have the same shape");
+    // Equal headdim keeps the caller's width. qk > v is padded by
+    // _flash_attn_backward before this call.
+    TORCH_CHECK(q_headdim == k_headdim, "mha_bwd: query and key must have the same head dimension");
+    TORCH_CHECK(v_headdim == dout_headdim, "mha_bwd: value and dout must have the same head dimension");
+    const bool is_mla_headdim = (q_headdim > v_headdim);
+    TORCH_CHECK(q_headdim > 0 && q_headdim <= 512, "mha_bwd: headdim must be in (0, 512].");
+    TORCH_CHECK(q_headdim >= v_headdim,
+                "mha_bwd: unequal headdim is only supported for MLA (qk > v), got qk=", q_headdim, ", v=", v_headdim);
+    // MLA 下 dout/out 的最后一维与 v 相同（128），其余维度与 q 相同。
+    TORCH_CHECK(dout_sizes.size() == qsizes.size() && out_sizes.size() == qsizes.size(),
+                "mha_bwd: q/dout/out must have the same rank");
+    for (int64_t i = 0; i + 1 < static_cast<int64_t>(qsizes.size()); i++) {
+        TORCH_CHECK(qsizes[i] == dout_sizes[i] && qsizes[i] == out_sizes[i],
+                    "mha_bwd: q and dout/out must match except the head dimension");
+    }
+    TORCH_CHECK(static_cast<uint32_t>(out_sizes[expected_dim - 1]) == v_headdim, "mha_bwd: out head dim must match v");
+    TORCH_CHECK(ksizes.size() == vsizes.size(), "mha_bwd: k and v must have the same rank");
+    for (int64_t i = 0; i + 1 < static_cast<int64_t>(ksizes.size()); i++) {
+        TORCH_CHECK(ksizes[i] == vsizes[i], "mha_bwd: k and v must match except the head dimension");
+    }
     if (is_varlen_q) {
         // TND: q/dout=(total_q,nheads,d), k/v=(total_k,nheads_k,d)
         TORCH_CHECK(static_cast<uint32_t>(vsizes[1]) == nheads_k, "mha_bwd: v nheads_k must match k");
@@ -949,9 +1027,28 @@ std::vector<at::Tensor> mha_bwd(
         TORCH_CHECK(qsizes[0] == ksizes[0], "mha_bwd: q and k must share the same batch size");
         TORCH_CHECK(static_cast<uint32_t>(vsizes[2]) == nheads_k, "mha_bwd: v nheads_k must match k");
     }
-    // Kernel template only has 64/128/192/256 specializations.
-    // For non-exact dims (e.g. 1, 80), choose the nearest supported bucket.
-    uint32_t qk_headdim_kernel = q_headdim <= 64 ? 64 : (q_headdim <= 128 ? 128 : (q_headdim <= 192 ? 192 : 256));
+    // Equal widths in (0, 512] select Aligned{64,128,192,256,512}; tiling keeps
+    // the real width. qk > v that is still unequal after padding uses Mla192Dv128.
+    auto headdim_template = [](uint32_t d) { return d == 64 || d == 128 || d == 192 || d == 256; };
+    auto headdim_bucket = [](uint32_t d) {
+        return d <= 64 ? 64u : (d <= 128 ? 128u : (d <= 192 ? 192u : (d <= 256 ? 256u : 512u)));
+    };
+    uint32_t qk_headdim_kernel = 0;
+    uint32_t v_headdim_kernel = 0;
+    if (is_mla_headdim) {
+        TORCH_CHECK(headdim_template(q_headdim),
+                    "mha_bwd: qk > v must already be padded to a kernel template (64/128/192/256), got ", q_headdim);
+        TORCH_CHECK(headdim_template(v_headdim),
+                    "mha_bwd: qk > v must already be padded to a kernel template (64/128/192/256), got v=", v_headdim);
+        TORCH_CHECK(q_headdim <= 192 && v_headdim <= 128,
+                    "mha_bwd: unequal headdim must fit Mla192Dv128 (qk > v, qk <= 192, v <= 128), got qk=", q_headdim,
+                    ", v=", v_headdim);
+        qk_headdim_kernel = q_headdim;
+        v_headdim_kernel = v_headdim;
+    } else {
+        qk_headdim_kernel = headdim_bucket(q_headdim);
+        v_headdim_kernel = qk_headdim_kernel;
+    }
     int64_t batch_size = is_varlen_q ? (cu_seqlens_q.size(0) - 1) : qsizes[0];
     TORCH_CHECK(batch_size > 0, "mha_bwd: batch size must be positive");
     if (seqused_q_.has_value()) {
@@ -970,6 +1067,8 @@ std::vector<at::Tensor> mha_bwd(
     }
     TORCH_CHECK(!deterministic || (!seqused_q_.has_value() && !seqused_k_.has_value()),
                 "mha_bwd: seqused_q/seqused_k with deterministic is not supported yet");
+    // Deterministic workspace accumulation does not cover D=512 K-tiling; disallow headdim > 256 when enabled.
+    TORCH_CHECK(!(deterministic && q_headdim > 256), "mha_bwd: deterministic backward does not support headdim > 256");
     TORCH_CHECK(!is_varlen_q || max_seqlen_q_.has_value(), "max_seqlen_q must be provided in varlen bwd.");
     TORCH_CHECK(!is_varlen_q || max_seqlen_k_.has_value(), "max_seqlen_k must be provided in varlen bwd.");
     int64_t max_seqlen_q = is_varlen_q ? max_seqlen_q_.value() : qsizes[1];
@@ -999,6 +1098,8 @@ std::vector<at::Tensor> mha_bwd(
     bool is_local = false;
     NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right, is_causal,
                              is_local);
+    // 不等维（qk > v）MLA 走 BAND mask，支持 sliding window，不支持确定性计算。
+    TORCH_CHECK(!is_mla_headdim || !deterministic, "mha_bwd: unequal headdim (qk > v) does not support deterministic");
     const bool has_attn_mask = is_causal || is_local;
     if (is_causal) {
         fagInfo.maskType = static_cast<int32_t>(FAGTiling::MaskType::MASK_CAUSUAL);
@@ -1023,13 +1124,13 @@ std::vector<at::Tensor> mha_bwd(
     fagInfo.isDeterministic = deterministic;
     // Use FAG constants, independently of the public layout codes.
     fagInfo.layout = static_cast<int32_t>(is_varlen_q ? TND : (is_bnsd ? BNSD : BSND));
-    at::Tensor cu_seqlens_q_cpu_for_tiling;
-    at::Tensor cu_seqlens_k_cpu_for_tiling;
     at::Tensor seqused_q_cpu_for_tiling;
     at::Tensor seqused_k_cpu_for_tiling;
     if (is_varlen_q) {
-        cu_seqlens_q_cpu_for_tiling = cu_seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
-        cu_seqlens_k_cpu_for_tiling = cu_seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        if (!use_mla_host_path) {
+            cu_seqlens_q_cpu_for_tiling = cu_seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+            cu_seqlens_k_cpu_for_tiling = cu_seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        }
         // Region lists only: sizes must cover the full packed tensors; seqused never shrinks them.
         // Tiling expects cumulative seqlens with length B and no leading zero.
         fagInfo.qSeqlenList = static_cast<int32_t*>(cu_seqlens_q_cpu_for_tiling.data_ptr()) + 1;
@@ -1048,6 +1149,20 @@ std::vector<at::Tensor> mha_bwd(
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     FAGTilingData fagTilingData;
     FAGTiling::GetFAGTilingParam(fagInfo, blockDim, aivNum, ubSize, fagTilingData);
+    fagTilingData.l1CustomMm12 = is_mla_headdim && !deterministic && !has_softcap && has_attn_mask &&
+                                 fagTilingData.qSeqlen >= 512 && fagTilingData.kvSeqlen >= 512 &&
+                                 fagTilingData.s1CvInner == 512 && fagTilingData.s2CvInner == 512;
+
+    // MM12 and P/dS NZ formatting is independent of L1Custom dispatch.
+    fagTilingData.mm1IsNZOut =
+        fagTilingData.l1CustomMm12 ||
+        (is_mla_headdim && fagTilingData.vHeadDim == 128 && !deterministic && !has_softcap &&
+         fagTilingData.keepProb == 1.0f && !is_varlen_q && !is_bnsd && fagTilingData.qSeqlen < 1024 &&
+         fagTilingData.kvSeqlen < 1024 && fagTilingData.kvSeqlen % 128 != 0);
+
+    if (is_mla_headdim) {
+        blockDim = static_cast<uint32_t>(fagTilingData.aicNum);
+    }
     for (const auto& tensor : {q, k, v, out, dout}) {
         TORCH_CHECK(tensor.stride(is_varlen_q ? 0 : 1) >= tensor.size(-1), "mha_bwd: token rows must not overlap");
     }
@@ -1057,6 +1172,9 @@ std::vector<at::Tensor> mha_bwd(
     };
     fagTilingData.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
                                   tensor_strides(dout), tensor_strides(out), 1};
+    // The short head-owned path can initialize every output with its first write.
+    fagTilingData.fullPackedTensors = is_mla_headdim && is_varlen_q && q.size(0) == fagTilingData.t1 &&
+                                      k.size(0) == fagTilingData.t2 && v.size(0) == fagTilingData.t2;
     // Host-only std::vector members must not be shallow-copied into the GM tiling buffer.
     fagTilingData.actualSeqQlen.clear();
     fagTilingData.actualSeqKvlen.clear();
@@ -1071,11 +1189,17 @@ std::vector<at::Tensor> mha_bwd(
         at::empty({static_cast<long>(workspaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
 
     // alloc custom attn_mask
+    // MLA 按 device 缓存 2048x2048 常量三角 mask，避免重复构造与 H2D 拷贝。
+    // 普通分支继续按原有路径构造 mask。
     at::Tensor mask_gpu_tensor;
     if (has_attn_mask) {
-        const int64_t mask_dim = FAGTiling::ATTEN_MASK_COMPRESS_DIM;
-        mask_gpu_tensor = at::triu(at::ones({mask_dim, mask_dim}, at::device(c10::kCPU).dtype(at::kByte)), 1)
-                              .to(at::Device(at::kPrivateUse1));
+        if (is_mla_headdim) {
+            mask_gpu_tensor = MakeDeviceTriuMask();
+        } else {
+            const int64_t mask_dim = FAGTiling::ATTEN_MASK_COMPRESS_DIM;
+            mask_gpu_tensor = at::triu(at::ones({mask_dim, mask_dim}, at::device(c10::kCPU).dtype(at::kByte)), 1)
+                                  .to(at::Device(at::kPrivateUse1));
+        }
     }
 
     uint64_t fftsAddr{0};
@@ -1152,7 +1276,9 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.is_softcap = has_softcap;
     bwd_args.has_attn_mask = has_attn_mask;
     bwd_args.deterministic = deterministic;
+    bwd_args.original_qk_gt_v = original_qk_gt_v || q_headdim > v_headdim;
     bwd_args.qk_headdim_kernel = qk_headdim_kernel;
+    bwd_args.v_headdim_kernel = v_headdim_kernel;
     bwd_args.dOutDevice = dOutDevice;
     bwd_args.qDevice = qDevice;
     bwd_args.kDevice = kDevice;
@@ -1281,7 +1407,7 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
                     "seqused must be a 1-D int32 tensor");
     }
 
-    if (seqlen == 0 || num_heads == 0 || head_dim == 0) {
+    if (seqlen == 0 || num_heads == 0) {
         return {out, lse_out};
     }
 
@@ -1379,8 +1505,15 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 PYBIND11_MODULE(flash_attn_npu_3, m)
 {
     m.doc() = "FlashAttention";
+    m.def("_clear_device_mask_cache", &ClearDeviceTriuMaskCache);
+    py::module_::import("atexit").attr("register")(m.attr("_clear_device_mask_cache"));
     m.def("fwd", &mha_fwd, "Forward pass, with KV-cache");
-    m.def("bwd", &mha_bwd, "Backward pass");
+    m.def("bwd", &mha_bwd, "Backward pass", py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"),
+          py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
+          py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"), py::arg("window_size_left"),
+          py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
+          py::arg("layout"), py::arg("original_qk_gt_v") = false);
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU");
     m.def("fwd_combine", &mha_combine, "Combine split attention partial outputs", py::arg("out_partial"),
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),

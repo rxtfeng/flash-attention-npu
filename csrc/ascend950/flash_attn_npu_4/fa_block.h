@@ -1,8 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Modified by Minghua Shen, 2026
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef FAI_BLOCK_HPP
 #define FAI_BLOCK_HPP
@@ -16,6 +12,13 @@ inline constexpr MaskCategory NO_MASK = MaskCategory::NO_MASK;
 inline constexpr MaskCategory CAUSAL_MASK = MaskCategory::MASK_CAUSAL;
 inline constexpr MaskCategory SLIDING_WINDOW_MASK = MaskCategory::MASK_SWA;
 } // namespace QuantMask
+
+namespace fa950_stats {
+inline constexpr uint32_t STATS_TASK_STAGES = 4U;
+inline constexpr uint32_t STATS_SLOT_ELEM_NUM = 64U;
+inline constexpr uint32_t STATS_SLOT_BYTES = STATS_SLOT_ELEM_NUM * 4U;
+inline constexpr uint32_t STATS_BYTES = STATS_TASK_STAGES * STATS_SLOT_BYTES;
+} // namespace fa950_stats
 
 namespace Catlass::Epilogue {
 

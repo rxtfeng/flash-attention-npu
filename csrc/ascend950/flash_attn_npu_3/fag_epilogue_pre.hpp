@@ -1,15 +1,24 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
  */
 #ifndef FLASH_ATTN_NPU_ASCEND950_V3_FAG_EPILOGUE_PRE_HPP
 #define FLASH_ATTN_NPU_ASCEND950_V3_FAG_EPILOGUE_PRE_HPP
 
 #include "catlass/arch/resource.hpp"
 #include "fag_common.h"
+#include "fag_column_schedule.hpp"
 
 namespace Catlass::Epilogue::Block {
 
-template <class ArchTag, class TilingData>
+template <class ArchTag, class TilingData, bool PlannedKernel = false>
 class FagPre {
   public:
     CATLASS_DEVICE void Init(Catlass::Arch::Resource<ArchTag>& resource, GM_ADDR workspace, GM_ADDR tiling)
@@ -24,6 +33,21 @@ class FagPre {
 
     CATLASS_DEVICE void operator()(uint32_t vectorCoreId, uint32_t vectorCoreNum, event_t vToMte3Event)
     {
+        // A head-owned deterministic lane overwrites every dQ row in column zero.
+        // Its private KV slots also initialize on first use.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool grouped = tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+#else
+        const bool causalPlan = tiling_->detKind == fag_det::KIND_BALANCED_COLUMN &&
+                                tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
+        const bool grouped = tiling_->detDenseFirst || causalPlan || tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+#endif
+                             tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
+                             (tiling_->layout != static_cast<uint32_t>(FAGTiling950::Layout::TND) &&
+                              tiling_->detKind == fag_det::KIND_TND_GQA_COLUMN);
+        if (tiling_->wideHeadOwn != 0 || fag_det::OwnsHead(tiling_->detKind) || grouped) {
+            return;
+        }
         constexpr uint32_t tileElements = 20U * 1024U;
         AscendC::Duplicate(zeroUb_, 0.0F, tileElements);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event);
@@ -39,12 +63,18 @@ class FagPre {
                                      : static_cast<uint64_t>(tiling_->totalQ) * tiling_->qHeadNum * tiling_->qkHeadDim;
         const uint64_t dkCount = static_cast<uint64_t>(tiling_->totalKv) * tiling_->kvHeadNum * tiling_->qkHeadDim;
         const uint64_t dvCount = static_cast<uint64_t>(tiling_->totalKv) * tiling_->kvHeadNum * tiling_->vHeadDim;
-        ClearRegion(dqWorkspace_, dqCount, vectorCoreId, vectorCoreNum);
-        // BN2S2 with per-core private dk/dv: the private regions' first write
-        // of a column overwrites stale data, so only dq is zeroed.
-        if (tiling_->detPrivDkv == 0) {
+        if (!PlannedKernel || tiling_->columnPlanKind != 3U) {
+            ClearRegion(dqWorkspace_, dqCount, vectorCoreId, vectorCoreNum);
+        }
+        // Skip dk/dv workspace clear when those regions are unused or overwritten:
+        //   - detPrivDkv: first write overwrites the private column buffer
+        //   - earlyDkvCast: Fixpipe writes bf16 outputs; dk/dv WS size is 0
+        //   - skipDkvClear: D<=128 full-coverage; first Fixpipe overwrites each column
+        if (tiling_->detPrivDkv == 0 && tiling_->earlyDkvCast == 0 && tiling_->skipDkvClear == 0) {
             ClearRegion(dkWorkspace_, dkCount, vectorCoreId, vectorCoreNum);
-            ClearRegion(dvWorkspace_, dvCount, vectorCoreId, vectorCoreNum);
+            if (tiling_->wideDvResident == 0 || tiling_->legacyVarlenSchedule == 2U) {
+                ClearRegion(dvWorkspace_, dvCount, vectorCoreId, vectorCoreNum);
+            }
         }
         // readyCounter/doneCounter live at workspace_[0..15]. The non-det
         // tiler sets dqOffset=0 so ClearRegion already zeros that range;

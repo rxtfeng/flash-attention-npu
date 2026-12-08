@@ -1,17 +1,25 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
+ */
 
 #ifndef KERNEL_COMMON
 #define KERNEL_COMMON
+#include "fused_task.h"
 
+// Host TUs (flash_api.cpp/mha_fwd.cpp include this via fwd_dispatch.hpp) get the
+// GM_ADDR/__aicore__ vocabulary from this extension's host_compat.hpp; only the ASC
+// frontend needs kernel_operator.h.
+#if defined(__CCE__)
 #include "kernel_operator.h"
+#endif
 
 constexpr int32_t NUM1 = 1;
 constexpr int32_t NUM4 = 4;
@@ -117,18 +125,7 @@ enum class CacheLayout : uint8_t {
 __aicore__ inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize,
                                           bool restrictMergedRowsForLargeD = false)
 {
-    uint32_t tile = qSeqlen == 0U ? Q_M_TILE_MAX : (Q_M_TILE_MAX / qSeqlen) / Q_N_SPLIT_ALIGN * Q_N_SPLIT_ALIGN;
-    if (restrictMergedRowsForLargeD && qSeqlen != 0U) {
-        constexpr uint32_t MAX_M_FOR_LARGE_D = Q_M_TILE_MAX / 2U;
-        uint32_t maxTile = MAX_M_FOR_LARGE_D / qSeqlen;
-        maxTile = maxTile > 0U ? maxTile : 1U;
-        tile = tile < maxTile ? tile : maxTile;
-    }
-    tile = tile < groupSize ? tile : groupSize;
-    if (tile > Q_N_SPLIT_ALIGN) {
-        tile = tile / Q_N_SPLIT_ALIGN * Q_N_SPLIT_ALIGN;
-    }
-    return tile < 1U ? 1U : tile;
+    return fa950_task::LegacyHeadTile(qSeqlen, groupSize, restrictMergedRowsForLargeD ? 64U : 128U);
 }
 
 #endif

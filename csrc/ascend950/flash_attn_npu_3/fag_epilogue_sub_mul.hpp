@@ -1,5 +1,13 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
+ * Modified by Minghua Shen, 2026.
  *
  * Ascend950 FlashAttention v3 backward dS epilogue.
  */
@@ -57,16 +65,30 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
         deltaWorkspaceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + tiling_->deltaOffset));
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    template <class TensorDelta>
+    CATLASS_DEVICE void PrefetchPacked(TensorDelta& dst, uint64_t offset, uint32_t rows)
+    {
+        AscendC::DataCopyExtParams copy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+        AscendC::DataCopyPad(dst, deltaWorkspaceGm_[offset], copy, pad);
+    }
+
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     template <class TensorDP, class TensorP, class TensorSoftcapGrad, class TensorDelta, class TensorDS>
     CATLASS_DEVICE void operator()(FAGBlockInfo const& block, TensorDP const& ubDPTensor, TensorP const& ubPTensor,
                                    TensorSoftcapGrad const& ubSoftcapGradTensor, TensorDS& ubDSTensor,
                                    TensorDelta& deltaUbTensor, TensorDS& l1DSTensor, event_t mte2ToVEvent,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                    event_t vToMte3Event, event_t mte3ToVEvent, uint32_t subBlockIdx)
+#else
+                                   event_t vToMte3Event, event_t mte3ToVEvent, uint32_t subBlockIdx,
+                                   bool rowsPrefetched = false)
+#endif
     {
         using namespace AscendC::MicroAPI;
-        constexpr uint32_t rowStride = 128;
-        constexpr uint32_t lanes = 64;
         constexpr uint32_t c0 = 32U / sizeof(ElementDS);
+        const uint32_t l1RowWidth = tiling_->kvTile;
 
         const uint32_t m = subBlockIdx == 0 ? block.firstHalfRealS1 : block.s1Extend - block.firstHalfRealS1;
         const uint32_t rowOffset = subBlockIdx * block.firstHalfRealS1;
@@ -80,12 +102,28 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
                 ? head * tiling_->totalQ + qBase
                 : (static_cast<uint64_t>(block.batchIdx) * tiling_->qHeadNum + head) * tiling_->qSeqlen +
                       block.s1Start + rowOffset;
-        AscendC::DataCopyExtParams deltaCopyParams{static_cast<uint16_t>(m), static_cast<uint32_t>(sizeof(float)), 0, 0,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool packedDelta = tiling_->dkCastInUb != 0;
+        AscendC::DataCopyExtParams deltaCopyParams{static_cast<uint16_t>(packedDelta ? 1U : m),
+                                                   static_cast<uint32_t>((packedDelta ? m : 1U) * sizeof(float)), 0, 0,
                                                    0};
         AscendC::DataCopyPadExtParams<float> deltaPadParams{false, 0, 0, 0};
         AscendC::DataCopyPad(deltaUbTensor, deltaWorkspaceGm_[deltaOffset], deltaCopyParams, deltaPadParams);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+#else
+        // Delta rows are contiguous in GM for every BN2S2 layout.
+        const bool packedDelta = tiling_->dkCastInUb != 0 || tiling_->detKind != 0;
+        if (!rowsPrefetched) {
+            AscendC::DataCopyExtParams deltaCopyParams{static_cast<uint16_t>(packedDelta ? 1U : m),
+                                                       static_cast<uint32_t>((packedDelta ? m : 1U) * sizeof(float)), 0,
+                                                       0, 0};
+            AscendC::DataCopyPadExtParams<float> deltaPadParams{false, 0, 0, 0};
+            AscendC::DataCopyPad(deltaUbTensor, deltaWorkspaceGm_[deltaOffset], deltaCopyParams, deltaPadParams);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+        }
+#endif
 
         auto dp = reinterpret_cast<__ubuf__ ElementDP*>(ubDPTensor.GetPhyAddr());
         auto p = reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr());
@@ -95,14 +133,18 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent);
 
-        ComputeSubMul(dp, p, softcapGrad, delta, out, m);
+        if (packedDelta) {
+            ComputeSubMul<1>(dp, p, softcapGrad, delta, out, m);
+        } else {
+            ComputeSubMul<8>(dp, p, softcapGrad, delta, out, m);
+        }
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event);
         const uint32_t l1M = RoundUp(block.s1Extend, c0);
         const uint32_t l1Offset = subBlockIdx == 0 ? 0 : block.firstHalfRealS1 * c0;
-        AscendC::DataCopyParams copyParams{static_cast<uint16_t>(rowStride / c0), static_cast<uint16_t>(m), 1,
+        AscendC::DataCopyParams copyParams{static_cast<uint16_t>(l1RowWidth / c0), static_cast<uint16_t>(m), 1,
                                            static_cast<uint16_t>(l1M - m)};
         AscendC::DataCopy(l1DSTensor[l1Offset], ubDSTensor, copyParams);
 
@@ -110,6 +152,7 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
     }
 
   private:
+    template <uint32_t DeltaStride>
     __simd_vf__ inline static void ComputeSubMul(__ubuf__ ElementDP* dp, __ubuf__ ElementP* p,
                                                  __ubuf__ float* softcapGrad, __ubuf__ float* delta,
                                                  __ubuf__ ElementDS* out, uint32_t m)
@@ -139,7 +182,7 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
         for (uint32_t i = 0; i < m; ++i) {
             LoadAlign(dp0, dp + i * rowStride);
             LoadAlign(dp1, dp + i * rowStride + lanes);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(deltaV, delta + i * 8U);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(deltaV, delta + i * DeltaStride);
             if constexpr (IS_SOFTCAP) {
                 // Softcap path: P still comes from NZ b16; softcapGrad lives
                 // in the fp32 ND buffer that non-softcap reuses for P.

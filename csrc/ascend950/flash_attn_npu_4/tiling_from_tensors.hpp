@@ -1,7 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef CSRC_ASCENDC950_FLASH_ATTN_NPU_v4_TILING_FROM_TENSORS_HPP
 #define CSRC_ASCENDC950_FLASH_ATTN_NPU_v4_TILING_FROM_TENSORS_HPP
@@ -183,11 +180,8 @@ fill_inference_context(optiling::FAInferContext& ctx, SeqlenScratch& scratch, co
     ctx.qSeqlenList = scratch.q.data();
     ctx.kvSeqlenList = scratch.kv.data();
 
-    // With softcap the kernel folds the scale into the softcap input:
-    // logits = softcap * tanh(softmax_scale * qk / softcap), so the epilogue
-    // scales S by softmax_scale / softcap and then applies tanh * softcap.
     if (softcapValue > 0.0f) {
-        ctx.scaleValue = softmax_scale / softcapValue;
+        ctx.scaleValue = 2.0f * softmax_scale / softcapValue;
     } else {
         ctx.scaleValue = softmax_scale;
     }

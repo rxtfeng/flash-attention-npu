@@ -1,5 +1,12 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ *
  * Modified by Minghua Shen, 2026.
  */
 
@@ -8,6 +15,8 @@
 #include "tilingdata.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
+#include "fused_task.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -20,29 +29,6 @@ inline uint32_t CeilDiv(uint32_t a, uint32_t b)
     return (b == 0) ? 0 : (a + b - 1) / b;
 }
 
-inline uint32_t QNBlockTile(uint32_t qSeqlen, uint32_t groupSize,
-                            bool restrictMergedRowsForLargeD)
-{
-    // Must match kernel GetQNBlockTile (S/N combined axis): several Q heads are
-    // merged into one task. Using a per-head task count here overcounts
-    // totalTaskNum for GQA/MQA and makes the kernel schedule phantom tasks past
-    // the last batch, causing out-of-bounds GM access (507015).
-    constexpr uint32_t Q_M_TILE_MAX = 128;
-    constexpr uint32_t Q_N_SPLIT_ALIGN = 2;
-    uint32_t tile = qSeqlen == 0U ? Q_M_TILE_MAX :
-        (Q_M_TILE_MAX / qSeqlen) / Q_N_SPLIT_ALIGN * Q_N_SPLIT_ALIGN;
-    if (restrictMergedRowsForLargeD && qSeqlen != 0U) {
-        constexpr uint32_t MAX_M_FOR_LARGE_D = Q_M_TILE_MAX / 2U;
-        uint32_t maxTile = MAX_M_FOR_LARGE_D / qSeqlen;
-        maxTile = maxTile > 0U ? maxTile : 1U;
-        tile = tile < maxTile ? tile : maxTile;
-    }
-    tile = tile < groupSize ? tile : groupSize;
-    if (tile > Q_N_SPLIT_ALIGN) {
-        tile = tile / Q_N_SPLIT_ALIGN * Q_N_SPLIT_ALIGN;
-    }
-    return tile < 1U ? 1U : tile;
-}
 }  // namespace
 
 __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
@@ -57,6 +43,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     std::memset(tilingData, 0, sizeof(FAInferTilingData));
     const int32_t *seqlensQ = reinterpret_cast<const int32_t *>(metaArgs->seqlensQAddr);
     const int32_t *cacheSeqlens = reinterpret_cast<const int32_t *>(metaArgs->cacheSeqlensAddr);
+    const auto readLength = [](const int32_t *lengths, uint32_t batch, bool cumulative) {
+        const uint32_t value = static_cast<uint32_t>(lengths[batch]);
+        return cumulative ? static_cast<uint32_t>(lengths[batch + 1]) - value : value;
+    };
 
     tilingData->batch = metaArgs->batch;
     tilingData->numHeads = metaArgs->numHeads;
@@ -76,14 +66,18 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     // Match host tiling's actual maximum, including callers whose declared
     // max_seqlen_q is a loose bound. The task grouping and UB policy must agree.
     uint32_t actualMaxQ = metaArgs->maxQSeqlen;
+    uint32_t actualMaxKv = 0U;
     uint64_t fullQ128Tasks = 0;
     if (seqlensQ != nullptr)
         actualMaxQ = 0;
     for (uint32_t b = 0; b < metaArgs->batch; ++b) {
-        const uint32_t len = seqlensQ ? static_cast<uint32_t>(seqlensQ[b]) : metaArgs->maxQSeqlen;
+        const uint32_t len =
+            seqlensQ ? readLength(seqlensQ, b, metaArgs->qCumulative) : metaArgs->maxQSeqlen;
         actualMaxQ = len > actualMaxQ ? len : actualMaxQ;
-        const uint32_t activeQ = fa950_plan::ActiveQueryRows(len, cacheSeqlens[b], metaArgs->maskType != 0U,
-                                                           metaArgs->windowSizeRight);
+        const uint32_t kvLen = readLength(cacheSeqlens, b, metaArgs->kvCumulative);
+        actualMaxKv = std::max(actualMaxKv, kvLen);
+        const uint32_t activeQ =
+            fa950_plan::ActiveQueryRows(len, kvLen, metaArgs->maskType != 0U, metaArgs->windowSizeRight);
         fullQ128Tasks += uint64_t(activeQ / Q_TILE_CEIL) * metaArgs->numHeads;
     }
     const uint32_t qBaseTile = fa950_plan::SelectQueryTile(metaArgs->embeddingSize, metaArgs->embeddingSizeV,
@@ -114,6 +108,13 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->qSeqlenAligned = 0;
     tilingData->kvSeqlenAligned = 0;
 
+    // D512 packs one Q/K/V slot each with the full 512 dims; keep the fields
+    // identical to Host tiling and the device-side address plan.
+    const bool d512 = fa950_plan::IsD512(metaArgs->embeddingSize, metaArgs->embeddingSizeV);
+    if (d512) {
+        fa950_plan::ApplyD512ResourceFields(*tilingData);
+    }
+
     uint32_t maxQSeqlen = 0;
     uint32_t maxKvSeqlen = 0;
     uint32_t totalTaskNum = 0;
@@ -123,12 +124,25 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         metaArgs->metaOutAddr + fa_metadata::KvSeqlenOffset(hasMask));
     kvCum[0] = 0;
     uint32_t kvCumSum = 0;
+    // Short-KV flag must be identical to the host tiling and the AICore view, so
+    // it is resolved once from the global max KV length before the task loop.
+    // Varlen KV arrives as prefixes (kvCumulative), so the short-KV decision must
+    // go through readLength like the task loop below; reading the prefixes
+    // directly reports the accumulated total and desyncs the AICore task count.
+    uint32_t preMaxKv = 0;
+    for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
+        const uint32_t kvSeqlen = readLength(cacheSeqlens, batchIdx, metaArgs->kvCumulative);
+        if (kvSeqlen > preMaxKv) {
+            preMaxKv = kvSeqlen;
+        }
+    }
+    const bool tinyKvFusion = preMaxKv <= BASE_KV_SIZE;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
         if (seqlensQ != nullptr) {
-            qSeqlen = static_cast<uint32_t>(seqlensQ[batchIdx]);
+            qSeqlen = readLength(seqlensQ, batchIdx, metaArgs->qCumulative);
         }
-        uint32_t kvSeqlen = static_cast<uint32_t>(cacheSeqlens[batchIdx]);
+        const uint32_t kvSeqlen = readLength(cacheSeqlens, batchIdx, metaArgs->kvCumulative);
         if (qSeqlen > maxQSeqlen) {
             maxQSeqlen = qSeqlen;
         }
@@ -137,12 +151,18 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         }
         kvCumSum += kvSeqlen;
         kvCum[batchIdx + 1] = static_cast<int32_t>(kvCumSum);
-        const uint32_t curQNBlockTile = QNBlockTile(
-            qSeqlen, groupSize, qBaseTile < Q_TILE_CEIL);
-        const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
-        const uint32_t curQNBlockNum = qNBlockNumPerGroup * metaArgs->numHeadsK;
-        const uint32_t curQSBlockNum = CeilDiv(qSeqlen, qBaseTile);
-        const uint32_t curTaskNum = curQNBlockNum * curQSBlockNum;
+        // Cross-group tail fusion needs the masked kernel: the unmasked path runs
+        // the DN variant, which does not implement KV segments. Keeping the
+        // condition mask-only also keeps it identical to the AICore's view.
+        // The Q layout is fixed only when the caller supplied no per-batch Q
+        // lengths; that is the same condition the pre-prefix API called
+        // isVarlen == 0 (see flash_api.cpp: seqlensQAddr == 0).
+        const auto shape = fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK,
+            qBaseTile, metaArgs->batch, metaArgs->blockDim, seqlensQ == nullptr,
+            metaArgs->quantMode != 0U, metaArgs->maskType != 0U,
+            tinyKvFusion);
+        const uint32_t curTaskNum = shape.totalTasks;
+        tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
@@ -162,3 +182,5 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     AscendC::DataStoreBarrier();
     return 0;
 }
+
+#include "fag_aicpu_probe_impl.h"

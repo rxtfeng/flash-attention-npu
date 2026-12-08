@@ -1,13 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef TILINGDATA_H
 #define TILINGDATA_H
@@ -108,7 +99,7 @@ struct FAInferTilingData {
 
     uint64_t padding1;
     uint64_t padding2;
-    uint32_t padding3;
+    uint32_t fusedCrossGroup;
     int64_t preToken = 0;
     int64_t nextToken = 0;
     int64_t windowSizeLeft = 0;
@@ -245,9 +236,9 @@ struct FAInferTilingData {
     {
         return padding2;
     }
-    uint32_t get_padding3() const
+    uint32_t get_fusedCrossGroup() const
     {
-        return padding3;
+        return fusedCrossGroup;
     }
     uint64_t get_splitLseTotalSize() const
     {
@@ -354,9 +345,9 @@ struct FAInferTilingData {
     {
         padding2 = value;
     }
-    void set_padding3(uint32_t value)
+    void set_fusedCrossGroup(uint32_t value)
     {
-        padding3 = value;
+        fusedCrossGroup = value;
     }
     void set_sparseMode(int32_t value)
     {

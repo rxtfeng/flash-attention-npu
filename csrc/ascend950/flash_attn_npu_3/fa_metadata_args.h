@@ -1,7 +1,4 @@
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * Modified by Minghua Shen, 2026.
- */
+// Copyright (c) 2026, Minghua Shen.
 
 #ifndef CSRC_ASCEND950_FLASH_ATTN_NPU_3_FA_METADATA_ARGS_H
 #define CSRC_ASCEND950_FLASH_ATTN_NPU_3_FA_METADATA_ARGS_H
@@ -118,8 +115,8 @@ struct FAMetadataArgs {
     int64_t windowSizeLeft;
     int64_t windowSizeRight;
     uint32_t blockDim;
-    uint32_t isVarlen;
-    uint32_t isVarlenKv;
+    uint32_t qCumulative;
+    uint32_t kvCumulative;
     uint32_t pagedKV;
     uint32_t quantMode;
 };

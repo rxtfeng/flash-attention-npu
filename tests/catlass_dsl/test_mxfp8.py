@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Minghua Shen.
+
 """MXFP8 forward tests: golden, RNE, layouts, masks, and runtime.
 
 NPU cases carry explicit markers; CPU cases can be selected with ``-m "not npu"``.
@@ -22,9 +24,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 import flash_attn_npu_4 as fa4
 from flash_attn_npu_4.catlass_dsl import (
-    TensorwiseScales,
-    flash_attn_func_with_quant as flash_attn_func,
-    flash_attn_varlen_func_with_quant as flash_attn_varlen_func,
+    BlockScales,
+    flash_attn_func,
+    flash_attn_varlen_func,
     graph,
     interface,
     runtime,
@@ -403,16 +405,12 @@ def cpu_mxfp8_runtime(monkeypatch):
 )
 def test_mxfp8_fullgraph_dynamic_scale_rebinding(cpu_mxfp8_runtime, public, packed):
     if public:
-        entry = fa4.flash_attn_varlen_func_with_quant if packed else fa4.flash_attn_func_with_quant
+        entry = fa4.flash_attn_varlen_func if packed else fa4.flash_attn_func
     else:
-        entry = (
-            interface.flash_attn_varlen_func_with_quant
-            if packed
-            else interface.flash_attn_func_with_quant
-        )
+        entry = interface.flash_attn_varlen_func if packed else interface.flash_attn_func
 
     def call(q, k, v, qs, ks, vs, cq, ck):
-        options = dict(scales=TensorwiseScales(qs, ks, vs), return_lse=True)
+        options = dict(scales=BlockScales(qs, ks, vs), return_lse=True)
         if packed:
             options.update(
                 cu_seqlens_q=cq, cu_seqlens_k=ck, max_seqlen_q=q.shape[0], max_seqlen_k=k.shape[0]
@@ -426,15 +424,10 @@ def test_mxfp8_fullgraph_dynamic_scale_rebinding(cpu_mxfp8_runtime, public, pack
         cq = torch.tensor([0, length], dtype=torch.int32)
         ck = torch.tensor([0, length + 3], dtype=torch.int32)
         result = compiled(*data, cq, ck)
-        out, lse = result[:2]
+        out, lse = result
         assert out.shape == data[0].shape and out.dtype == torch.bfloat16
         assert torch.all(out == code)
         assert lse.shape == ((4, length) if packed else (1, 4, length))
-        if public and packed:
-            assert len(result) == 4
-            assert all(t.numel() == 0 and t.dtype == torch.float32 for t in result[2:])
-        else:
-            assert len(result) == 2
 
 
 def test_mxfp8_custom_op_schema_and_fake(cpu_mxfp8_runtime):
@@ -1111,7 +1104,7 @@ def test_mxfp8_rebinds_packed_boundaries_with_capacity(device, compiled):
             q,
             k,
             v,
-            scales=TensorwiseScales(qs, ks, vs),
+            scales=BlockScales(qs, ks, vs),
             cu_seqlens_q=cq,
             cu_seqlens_k=ck,
             max_seqlen_q=64,
@@ -1246,7 +1239,7 @@ def test_mxfp8_noncontiguous_data_and_scales(device, packed, native_scales):
         return result.view(value.dtype)
 
     inputs = tuple(strided(value) for value in inputs)
-    kwargs["scales"] = TensorwiseScales(*(strided(scale) for scale in kwargs["scales"]))
+    kwargs["scales"] = BlockScales(*(strided(scale) for scale in kwargs["scales"]))
     out, lse = flash_attn_varlen_func(*inputs, **kwargs, return_lse=True)
     expected, el = reference(case)
     check(out, expected)
